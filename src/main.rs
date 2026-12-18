@@ -514,36 +514,44 @@ async fn connect_peer(
     State(state): State<Arc<AppState>>,
     Form(payload): Form<ConnectPeer>,
 ) -> impl IntoResponse {
-    let onion_addr = payload.onion_address.trim();
     let nick = payload.nickname.trim();
 
-    let is_valid_onion = is_valid_onion_address(onion_addr);
-    
-    if !nick.is_empty() && is_valid_onion {
-        let _ = sqlx::query("INSERT OR IGNORE INTO peers (nickname, onion_address) VALUES (?, ?)")
-            .bind(nick)
-            .bind(onion_addr)
-            .execute(&state.pool)
-            .await;
-    } else if !is_valid_onion && !nick.is_empty() {
-        println!("⚠️ VALIDATION: Rejected invalid onion address: {}", onion_addr);
+    if !nick.is_empty() {
+        if let Some(onion_addr) = normalize_onion_address(&payload.onion_address) {
+            let _ = sqlx::query("INSERT OR IGNORE INTO peers (nickname, onion_address) VALUES (?, ?)")
+                .bind(nick)
+                .bind(&onion_addr)
+                .execute(&state.pool)
+                .await;
+        } else {
+            println!(
+                "⚠️ VALIDATION: Rejected invalid onion address: {}",
+                payload.onion_address.trim()
+            );
+        }
     }
-    
+
     get_peer_list(State(state)).await
 }
 
 /// Tor v3 onion address check: exactly 56 base32 characters (`a-z`, `2-7`,
-/// either case) followed by `.onion`.
+/// either case) followed by `.onion` (case-insensitive).
 fn is_valid_onion_address(addr: &str) -> bool {
-    match addr.strip_suffix(".onion") {
-        Some(host) => {
-            host.len() == 56
-                && host
-                    .bytes()
-                    .all(|b| matches!(b.to_ascii_lowercase(), b'a'..=b'z' | b'2'..=b'7'))
-        }
-        None => false,
+    if addr.len() != 62 || !addr.is_ascii() {
+        return false;
     }
+    let (host, suffix) = addr.split_at(56);
+    suffix.eq_ignore_ascii_case(".onion")
+        && host
+            .bytes()
+            .all(|b| matches!(b.to_ascii_lowercase(), b'a'..=b'z' | b'2'..=b'7'))
+}
+
+/// Trim, lowercase, and validate a Tor v3 onion address, returning its
+/// canonical lowercase form for storage and peer/recipient lookups.
+fn normalize_onion_address(addr: &str) -> Option<String> {
+    let normalized = addr.trim().to_ascii_lowercase();
+    is_valid_onion_address(&normalized).then_some(normalized)
 }
 
 async fn delete_peer(
@@ -875,7 +883,7 @@ async fn sync_messages(
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_onion_address;
+    use super::{is_valid_onion_address, normalize_onion_address};
 
     // 56 base32 chars, the length of a real Tor v3 onion host.
     const HOST: &str = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd";
@@ -885,6 +893,17 @@ mod tests {
         assert_eq!(HOST.len(), 56);
         assert!(is_valid_onion_address(&format!("{HOST}.onion")));
         assert!(is_valid_onion_address(&format!("{}.onion", HOST.to_uppercase())));
+        assert!(is_valid_onion_address(&format!("{}.ONION", HOST.to_uppercase())));
+    }
+
+    #[test]
+    fn normalizes_to_canonical_lowercase() {
+        let canonical = format!("{HOST}.onion");
+        assert_eq!(
+            normalize_onion_address(&format!("  {}.ONION \n", HOST.to_uppercase())),
+            Some(canonical)
+        );
+        assert_eq!(normalize_onion_address("not-an-onion"), None);
     }
 
     #[test]
