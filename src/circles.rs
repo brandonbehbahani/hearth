@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
 use tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 
+use crate::bridges::{BridgeShareAttestation, VouchedIntroduction};
 use crate::vault::Vault;
 use crate::{decode_hex_32, decode_hex_64, is_valid_onion_address, parse_verifying_key, push_len_prefixed};
 
@@ -605,6 +606,7 @@ pub struct CircleBatchSyncResponse {
 /// Core Multi-Circle Hybrid Post-Quantum MLS Engine.
 pub struct CircleEngine {
     provider: HearthMlsProvider,
+    vault: Option<Arc<Vault>>,
     onion_address: String,
     ed25519_signing_key: SigningKey,
     peer_id: String,
@@ -623,7 +625,7 @@ impl CircleEngine {
         let ed25519_pk_bytes = ed25519_signing_key.verifying_key().to_bytes();
         let peer_id = derive_peer_id(&ed25519_pk_bytes);
 
-        let provider = HearthMlsProvider::open(mls_store_path, vault)?;
+        let provider = HearthMlsProvider::open(mls_store_path, vault.clone())?;
 
         // Load or create our persistent ML-DSA-44 MLS signature keypair
         let scheme = CIRCLE_CIPHERSUITE.signature_algorithm();
@@ -643,12 +645,155 @@ impl CircleEngine {
 
         Ok(Self {
             provider,
+            vault,
             onion_address,
             ed25519_signing_key,
             peer_id,
             mls_signer,
             credential_with_key,
         })
+    }
+
+    fn seal_message_for_db(&self, plaintext: &str, envelope_id: &str) -> Result<String, String> {
+        match self.vault {
+            Some(ref v) => v.seal_db_text(plaintext, envelope_id.as_bytes()),
+            None => Ok(plaintext.to_string()),
+        }
+    }
+
+    fn open_message_from_db(&self, stored: &str, envelope_id: &str) -> Result<String, String> {
+        match self.vault {
+            Some(ref v) => v.open_db_text(stored, envelope_id.as_bytes()),
+            None => {
+                if Vault::is_sealed_db_field(stored) {
+                    Err("encrypted db message requires HEARTH_PASSPHRASE".into())
+                } else {
+                    Ok(stored.to_string())
+                }
+            }
+        }
+    }
+
+    /// Derive blinded, epoch-bound Lantern relay credentials `(circle_tag_hex, auth_token_hex)`
+    /// via RFC 9420 MLS `export_secret`. Only active members in the current epoch can compute
+    /// these values; the Lantern never learns the real `circle_id` or any plaintext.
+    pub fn export_lantern_credentials(&self, circle_id: &str) -> Result<(String, String), String> {
+        let group = self.load_group(circle_id)?;
+        let tag_bytes = group
+            .export_secret(self.provider.crypto(), "hearth-lantern-tag-v1", &[], 32)
+            .map_err(|e| format!("MLS export_secret(tag) failed: {e:?}"))?;
+        let token_bytes = group
+            .export_secret(self.provider.crypto(), "hearth-lantern-auth-v1", &[], 32)
+            .map_err(|e| format!("MLS export_secret(auth) failed: {e:?}"))?;
+        Ok((hex::encode(tag_bytes), hex::encode(token_bytes)))
+    }
+
+    /// Create a signed cross-Circle **Vouched Introduction** (`hearth://bridge-intro/v1/...`)
+    /// vouching for a member from one Circle to another without leaking Circle membership.
+    pub async fn create_vouched_introduction(
+        &self,
+        pool: &SqlitePool,
+        source_circle_id: &str,
+        introduced_peer_id: &str,
+        note: &str,
+        ttl_secs: i64,
+    ) -> Result<(VouchedIntroduction, String), String> {
+        let circle: CircleSummary = sqlx::query_as(
+            "SELECT circle_id, name, trust_policy, ciphersuite, current_epoch FROM circles WHERE circle_id = ?",
+        )
+        .bind(source_circle_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("db error: {e}"))?
+        .ok_or("source circle not found")?;
+
+        let member: CircleMemberInfo = sqlx::query_as(
+            "SELECT circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status FROM circle_members WHERE circle_id = ? AND peer_id = ? AND status = 'active'",
+        )
+        .bind(source_circle_id)
+        .bind(introduced_peer_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("db error: {e}"))?
+        .ok_or("introduced peer is not an active member of source circle")?;
+
+        let now = chrono::Utc::now().timestamp();
+        let intro = VouchedIntroduction {
+            introduced_peer_id: member.peer_id,
+            introduced_onion: member.onion_address,
+            introduced_signing_pk: member.signing_public_key,
+            introduced_display_name: member.display_name,
+            source_circle_label: circle.name,
+            note: note.trim().to_string(),
+            vouched_by_peer_id: self.peer_id.clone(),
+            vouched_by_signing_pk: hex::encode(self.ed25519_signing_key.verifying_key().to_bytes()),
+            expires_at: now + ttl_secs.max(60),
+            signature: String::new(),
+        }
+        .sign(&self.ed25519_signing_key);
+
+        let uri = intro.encode_uri()?;
+        Ok((intro, uri))
+    }
+
+    /// Consent-gated cross-Circle post (`BridgeShare`): forwards a `shareable = true` message
+    /// from `source_circle_id` into `target_circle_id` with a signed attestation.
+    pub async fn bridge_share_message(
+        &mut self,
+        pool: &SqlitePool,
+        source_circle_id: &str,
+        source_envelope_id: &str,
+        target_circle_id: &str,
+        bridger_name: &str,
+        include_author: bool,
+    ) -> Result<(CircleEnvelopeWire, CircleMessageRecord, BridgeShareAttestation), String> {
+        if source_circle_id == target_circle_id {
+            return Err("source and target circles must differ".into());
+        }
+
+        let source_circle: CircleSummary = sqlx::query_as(
+            "SELECT circle_id, name, trust_policy, ciphersuite, current_epoch FROM circles WHERE circle_id = ?",
+        )
+        .bind(source_circle_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("db error: {e}"))?
+        .ok_or("source circle not found")?;
+
+        let mut source_msg: CircleMessageRecord = sqlx::query_as(
+            "SELECT envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable FROM circle_messages WHERE circle_id = ? AND envelope_id = ?",
+        )
+        .bind(source_circle_id)
+        .bind(source_envelope_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("db error: {e}"))?
+        .ok_or("source message not found")?;
+
+        if !source_msg.shareable {
+            return Err("source message was not marked shareable by its author".into());
+        }
+        source_msg.content = self.open_message_from_db(&source_msg.content, &source_msg.envelope_id)?;
+
+        let attestation = BridgeShareAttestation {
+            source_circle_label: source_circle.name,
+            source_envelope_id: source_msg.envelope_id,
+            original_author_name: include_author.then_some(source_msg.author_name),
+            original_author_peer_id: include_author.then_some(source_msg.author_peer_id),
+            bridged_by_peer_id: self.peer_id.clone(),
+            bridged_by_name: bridger_name.trim().to_string(),
+            content: source_msg.content,
+            bridged_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            signature: String::new(),
+        }
+        .sign(&self.ed25519_signing_key);
+
+        let display_text = attestation.format_display();
+        let (env, record) = self
+            .send_message(pool, target_circle_id, bridger_name, &display_text, true)
+            .await?;
+
+        Ok((env, record, attestation))
     }
 
     fn load_or_create_mls_signer(
@@ -1232,6 +1377,7 @@ impl CircleEngine {
             shareable,
         };
 
+        let sealed_content = self.seal_message_for_db(&record.content, &record.envelope_id)?;
         sqlx::query(
             "INSERT OR IGNORE INTO circle_messages (envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
@@ -1239,7 +1385,7 @@ impl CircleEngine {
         .bind(&record.circle_id)
         .bind(&record.author_peer_id)
         .bind(&record.author_name)
-        .bind(&record.content)
+        .bind(&sealed_content)
         .bind(&record.client_timestamp)
         .bind(record.epoch)
         .bind(record.shareable)
@@ -1417,6 +1563,7 @@ impl CircleEngine {
                     shareable: inner.shareable,
                 };
 
+                let sealed_content = self.seal_message_for_db(&record.content, &record.envelope_id)?;
                 sqlx::query(
                     "INSERT OR IGNORE INTO circle_messages (envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 )
@@ -1424,7 +1571,7 @@ impl CircleEngine {
                 .bind(&record.circle_id)
                 .bind(&record.author_peer_id)
                 .bind(&record.author_name)
-                .bind(&record.content)
+                .bind(&sealed_content)
                 .bind(&record.client_timestamp)
                 .bind(record.epoch)
                 .bind(record.shareable)
@@ -1517,16 +1664,22 @@ impl CircleEngine {
     }
 
     pub async fn list_messages(
+        &self,
         pool: &SqlitePool,
         circle_id: &str,
     ) -> Result<Vec<CircleMessageRecord>, String> {
-        sqlx::query_as(
+        let mut rows: Vec<CircleMessageRecord> = sqlx::query_as(
             "SELECT envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable FROM circle_messages WHERE circle_id = ? ORDER BY rowid ASC LIMIT 200",
         )
         .bind(circle_id)
         .fetch_all(pool)
         .await
-        .map_err(|e| format!("db list circle messages failed: {e}"))
+        .map_err(|e| format!("db list circle messages failed: {e}"))?;
+
+        for row in &mut rows {
+            row.content = self.open_message_from_db(&row.content, &row.envelope_id)?;
+        }
+        Ok(rows)
     }
 
     pub async fn list_envelopes(
@@ -1806,5 +1959,49 @@ mod tests {
             &raw_ct,
         );
         assert!(bob.process_envelope(&bob_db, &cross_circle_env).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn circle_messages_are_encrypted_at_rest_in_sqlite_when_vault_enabled() {
+        let db = mem_pool().await;
+        let vault = Arc::new(crate::vault::test_vault(Some("strong-vault-passphrase")));
+        let mut alice = CircleEngine::new(
+            ALICE_ONION.to_string(),
+            SigningKey::from_bytes(&[7; 32]),
+            None,
+            Some(vault),
+        )
+        .unwrap();
+
+        let circle = alice.create_circle(&db, "VaultedCircle", "Alice").await.unwrap();
+        let (_, rec) = alice
+            .send_message(&db, &circle.circle_id, "Alice", "No plaintext in chat.db!", false)
+            .await
+            .unwrap();
+
+        // Raw SQLite row is ciphertext with HEARTH_DB_V1 prefix
+        let (raw_stored,): (String,) =
+            sqlx::query_as("SELECT content FROM circle_messages WHERE envelope_id = ?")
+                .bind(&rec.envelope_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert!(Vault::is_sealed_db_field(&raw_stored));
+        assert!(!raw_stored.contains("No plaintext"));
+
+        // Reading back through CircleEngine unseals cleanly
+        let decrypted = alice.list_messages(&db, &circle.circle_id).await.unwrap();
+        assert_eq!(decrypted.len(), 1);
+        assert_eq!(decrypted[0].content, "No plaintext in chat.db!");
+
+        // Unlocked engine without passphrase fails closed
+        let unlocked = CircleEngine::new(
+            ALICE_ONION.to_string(),
+            SigningKey::from_bytes(&[7; 32]),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(unlocked.list_messages(&db, &circle.circle_id).await.is_err());
     }
 }

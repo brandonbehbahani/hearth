@@ -133,10 +133,85 @@ function renderMessages(messages) {
         row.appendChild(user);
         row.appendChild(ts);
         row.appendChild(body);
+
+        if (msg.shareable && cachedCircles.length > 1) {
+            const bridgeSelect = document.createElement('select');
+            bridgeSelect.className = 'bridge-select';
+            const placeholder = document.createElement('option');
+            placeholder.value = '';
+            placeholder.textContent = 'Bridge →';
+            bridgeSelect.appendChild(placeholder);
+            for (const c of cachedCircles) {
+                if (c.circle_id === activeCircleId) continue;
+                const opt = document.createElement('option');
+                opt.value = c.circle_id;
+                opt.textContent = c.name;
+                bridgeSelect.appendChild(opt);
+            }
+            bridgeSelect.addEventListener('change', async () => {
+                const targetId = bridgeSelect.value;
+                if (!targetId) return;
+                bridgeSelect.value = '';
+                await bridgeMessage(activeCircleId, msg.envelope_id, targetId);
+            });
+            row.appendChild(bridgeSelect);
+        }
+
         feed.appendChild(row);
     }
 
     scrollToBottom();
+}
+
+async function bridgeMessage(sourceCircleId, sourceEnvelopeId, targetCircleId) {
+    const authorInput = document.getElementById('circle-author-input');
+    const bridgerName = (authorInput && authorInput.value.trim()) || 'Member';
+    try {
+        const res = await fetch(`/circles/${encodeURIComponent(sourceCircleId)}/bridge-share`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                source_envelope_id: sourceEnvelopeId,
+                target_circle_id: targetCircleId,
+                bridger_name: bridgerName,
+                include_author: true,
+            }),
+        });
+        if (!res.ok) {
+            setFeedback(await res.text(), true);
+            return;
+        }
+        setFeedback('Bridged consent-marked message into target Circle.');
+    } catch (e) {
+        setFeedback(`Bridge failed: ${e}`, true);
+    }
+}
+
+async function refreshLanterns() {
+    if (!activeCircleId) return;
+    const list = document.getElementById('lantern-list');
+    if (!list) return;
+    try {
+        const res = await fetch(`/circles/${encodeURIComponent(activeCircleId)}/lanterns`);
+        if (!res.ok) return;
+        const lanterns = await res.json();
+        list.textContent = '';
+        if (lanterns.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'muted';
+            empty.textContent = 'No Lantern relays attached yet. Run `cargo run -- --mode lantern` on an always-on host to add one.';
+            list.appendChild(empty);
+            return;
+        }
+        for (const l of lanterns) {
+            const row = document.createElement('div');
+            row.className = 'member-row';
+            row.textContent = `🏮 ${l.onion_address}`;
+            list.appendChild(row);
+        }
+    } catch (_) {
+        // Ignore transient errors
+    }
 }
 
 async function refreshCircles() {
@@ -164,6 +239,7 @@ function updateActiveCircleHeader(circle) {
     const nameEl = document.getElementById('active-circle-name');
     const metaEl = document.getElementById('active-circle-meta');
     const inviteBtn = document.getElementById('issue-invite-btn');
+    const lanternsBtn = document.getElementById('toggle-lanterns-btn');
     const membersBtn = document.getElementById('toggle-members-btn');
     const msgInput = document.getElementById('circle-msg-input');
     const sendBtn = document.getElementById('circle-send-btn');
@@ -172,6 +248,7 @@ function updateActiveCircleHeader(circle) {
     nameEl.textContent = circle.name;
     metaEl.textContent = `Epoch ${circle.current_epoch} · ${circle.trust_policy} · ${circle.ciphersuite}`;
     inviteBtn.disabled = false;
+    if (lanternsBtn) lanternsBtn.disabled = false;
     membersBtn.disabled = false;
     msgInput.disabled = false;
     msgInput.placeholder = `Message #${circle.name} (hybrid PQ encrypted)...`;
@@ -184,6 +261,7 @@ async function selectCircle(circleId) {
     const circle = cachedCircles.find((c) => c.circle_id === circleId);
     updateActiveCircleHeader(circle);
     renderMembersPanel(circle);
+    await refreshLanterns();
     await refreshActiveMessages();
 }
 
@@ -229,11 +307,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const joinForm = document.getElementById('join-circle-form');
     const chatForm = document.getElementById('circle-chat-form');
     const issueInviteBtn = document.getElementById('issue-invite-btn');
+    const toggleLanternsBtn = document.getElementById('toggle-lanterns-btn');
     const toggleMembersBtn = document.getElementById('toggle-members-btn');
     const copyInviteBtn = document.getElementById('copy-invite-btn');
     const closeInviteBtn = document.getElementById('close-invite-btn');
     const inviteBox = document.getElementById('invite-box');
     const inviteOutput = document.getElementById('invite-uri-output');
+    const lanternsPanel = document.getElementById('lanterns-panel');
+    const attachLanternForm = document.getElementById('attach-lantern-form');
     const membersPanel = document.getElementById('members-panel');
     const authorInput = document.getElementById('circle-author-input');
 
@@ -329,6 +410,35 @@ document.addEventListener('DOMContentLoaded', () => {
         closeInviteBtn.addEventListener('click', () => inviteBox.classList.add('hidden'));
     }
 
+    if (toggleLanternsBtn && lanternsPanel) {
+        toggleLanternsBtn.addEventListener('click', () => {
+            lanternsPanel.classList.toggle('hidden');
+            refreshLanterns();
+        });
+    }
+
+    if (attachLanternForm) {
+        attachLanternForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (!activeCircleId) return;
+            const onionInput = document.getElementById('lantern-onion-input');
+            const onionAddress = onionInput.value.trim();
+            if (!onionAddress) return;
+            const res = await fetch(`/circles/${encodeURIComponent(activeCircleId)}/lanterns`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ onion_address: onionAddress }),
+            });
+            if (!res.ok) {
+                setFeedback(await res.text(), true);
+                return;
+            }
+            onionInput.value = '';
+            setFeedback('Attached zero-knowledge Lantern relay to Circle.');
+            await refreshLanterns();
+        });
+    }
+
     if (toggleMembersBtn) {
         toggleMembersBtn.addEventListener('click', () => membersPanel.classList.toggle('hidden'));
     }
@@ -338,21 +448,24 @@ document.addEventListener('DOMContentLoaded', () => {
             e.preventDefault();
             if (!activeCircleId) return;
             const msgInput = document.getElementById('circle-msg-input');
+            const shareableInput = document.getElementById('circle-shareable-input');
             const content = msgInput.value.trim();
             const authorName = (authorInput && authorInput.value.trim()) || 'Member';
+            const shareable = Boolean(shareableInput && shareableInput.checked);
             if (!content) return;
 
             localStorage.setItem('hearth_display_name', authorName);
             const res = await fetch(`/circles/${encodeURIComponent(activeCircleId)}/messages`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ author_name: authorName, content, shareable: false }),
+                body: JSON.stringify({ author_name: authorName, content, shareable }),
             });
             if (!res.ok) {
                 setFeedback(await res.text(), true);
                 return;
             }
             msgInput.value = '';
+            if (shareableInput) shareableInput.checked = false;
             await refreshActiveMessages();
         });
     }

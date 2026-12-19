@@ -104,6 +104,7 @@
                 </div>
                 <div class="circle-bar-actions">
                     <button id="issue-invite-btn" type="button" class="action-btn" disabled>Issue Vouch Invite</button>
+                    <button id="toggle-lanterns-btn" type="button" class="action-btn" disabled>Lanterns</button>
                     <button id="toggle-members-btn" type="button" class="action-btn" disabled>Members</button>
                 </div>
             </div>
@@ -115,6 +116,15 @@
                     <button id="close-invite-btn" type="button" class="action-btn">Close</button>
                 </div>
                 <textarea id="invite-uri-output" readonly rows="3"></textarea>
+            </div>
+
+            <div id="lanterns-panel" class="members-panel hidden">
+                <div class="members-title">LANTERNS (ZERO-KNOWLEDGE OFFLINE RELAYS)</div>
+                <div id="lantern-list"></div>
+                <form id="attach-lantern-form" class="inline-form">
+                    <input id="lantern-onion-input" type="text" placeholder="Lantern .onion address (56 base32 + .onion)" required>
+                    <button type="submit" class="action-btn">Attach Lantern</button>
+                </form>
             </div>
 
             <div id="members-panel" class="members-panel hidden"></div>
@@ -132,6 +142,10 @@
         <form id="circle-chat-form">
             <input id="circle-author-input" type="text" placeholder="Your name" autocomplete="off">
             <input id="circle-msg-input" type="text" placeholder="Select a Circle to send a hybrid PQ encrypted message..." autocomplete="off" disabled>
+            <label class="shareable-toggle" title="Allow dual members to Bridge this message to another Circle">
+                <input id="circle-shareable-input" type="checkbox">
+                <span>Bridgeable</span>
+            </label>
             <button id="circle-send-btn" type="submit" disabled>Send</button>
         </form>
     </footer>

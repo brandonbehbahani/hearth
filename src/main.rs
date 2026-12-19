@@ -1,4 +1,6 @@
+mod bridges;
 mod circles;
+mod lantern;
 mod tor_auth;
 mod vault;
 
@@ -86,6 +88,7 @@ async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 
     circles::init_circle_tables(pool).await?;
     tor_auth::init_tor_auth_table(pool).await?;
+    lantern::init_lantern_relay_tables(pool).await?;
 
     Ok(())
 }
@@ -166,6 +169,10 @@ async fn main() -> anyhow::Result<()> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
+    if lantern::is_lantern_mode() {
+        return run_lantern_relay().await;
+    }
+
     let database_url = "sqlite://chat.db?mode=rwc";
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
@@ -184,11 +191,11 @@ async fn main() -> anyhow::Result<()> {
     println!("---------------------------------------");
     println!("✅ Database mounted: ./chat.db");
 
-    let vault = Arc::new(vault::Vault::from_env());
+    let vault = Arc::new(vault::Vault::from_env().map_err(|e| anyhow::anyhow!(e))?);
     if vault.is_encrypted() {
-        println!("🔒 Vault At-Rest Encryption: ACTIVE (Argon2id + ChaCha20-Poly1305)");
+        println!("🔒 Vault At-Rest Encryption: ACTIVE (Argon2id + ChaCha20-Poly1305 for keys + chat.db)");
     } else {
-        println!("⚠️  Vault At-Rest Encryption: UNLOCKED (set HEARTH_PASSPHRASE to seal keys on disk)");
+        println!("⚠️  Vault At-Rest Encryption: UNLOCKED (set HEARTH_PASSPHRASE to seal keys & chat.db on disk)");
     }
 
     let signing_key = get_or_create_identity(&vault)?;
@@ -304,11 +311,18 @@ async fn main() -> anyhow::Result<()> {
                     .map(|e| e.envelope_id.clone())
                     .collect();
 
-                let sync_req = {
+                let (sync_req, lantern_creds) = {
                     let engine = circle_sync_state.circle_engine.lock().await;
-                    engine.sign_batch_sync_request(&circle.circle_id, known_ids, local_envelopes)
+                    let req = engine.sign_batch_sync_request(
+                        &circle.circle_id,
+                        known_ids.clone(),
+                        local_envelopes.clone(),
+                    );
+                    let creds = engine.export_lantern_credentials(&circle.circle_id).ok();
+                    (req, creds)
                 };
 
+                // 1. Direct member-to-member batched Circle sync
                 for member in members {
                     if member.status != "active"
                         || member.onion_address == circle_sync_state.onion_address
@@ -333,6 +347,50 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                     });
+                }
+
+                // 2. Zero-Knowledge Lantern relay push + pull for offline delivery
+                if let Some((circle_tag, auth_token)) = lantern_creds {
+                    let attached_lanterns =
+                        lantern::list_circle_lanterns(&circle_sync_state.pool, &circle.circle_id)
+                            .await
+                            .unwrap_or_default();
+                    for l in attached_lanterns {
+                        let state = circle_sync_state.clone();
+                        let push_req = lantern::LanternPushRequest {
+                            circle_tag: circle_tag.clone(),
+                            auth_token: auth_token.clone(),
+                            envelopes: local_envelopes.clone(),
+                        };
+                        let pull_req = lantern::LanternPullRequest {
+                            circle_tag: circle_tag.clone(),
+                            auth_token: auth_token.clone(),
+                            known_envelope_ids: known_ids.clone(),
+                        };
+                        let target_onion = l.onion_address;
+                        tokio::spawn(async move {
+                            let _ = tor_post_json::<_, lantern::LanternPushResponse>(
+                                &state.tor_client,
+                                &target_onion,
+                                "/api/v1/lantern/push",
+                                &push_req,
+                            )
+                            .await;
+                            if let Ok(pulled) = tor_post_json::<_, lantern::LanternPullResponse>(
+                                &state.tor_client,
+                                &target_onion,
+                                "/api/v1/lantern/pull",
+                                &pull_req,
+                            )
+                            .await
+                            {
+                                let mut engine = state.circle_engine.lock().await;
+                                for env in &pulled.envelopes {
+                                    let _ = engine.process_envelope(&state.pool, env).await;
+                                }
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -456,6 +514,13 @@ async fn main() -> anyhow::Result<()> {
             get(list_circle_messages_handler).post(send_circle_message_handler),
         )
         .route("/circles/:id/remove", post(remove_circle_member_handler))
+        .route(
+            "/circles/:id/lanterns",
+            get(list_circle_lanterns_handler).post(attach_circle_lantern_handler),
+        )
+        .route("/circles/:id/bridge-share", post(bridge_share_handler))
+        .route("/bridges/introduction", post(create_vouched_intro_handler))
+        .route("/bridges/verify-introduction", post(verify_vouched_intro_handler))
         .nest_service("/assets", ServeDir::new("assets"))
         .layer(middleware::from_fn(security_headers))
         .with_state(app_state.clone());
@@ -1594,7 +1659,9 @@ async fn list_circle_messages_handler(
     State(state): State<Arc<AppState>>,
     Path(circle_id): Path<String>,
 ) -> Result<Json<Vec<circles::CircleMessageRecord>>, (StatusCode, String)> {
-    let msgs = circles::CircleEngine::list_messages(&state.pool, &circle_id)
+    let engine = state.circle_engine.lock().await;
+    let msgs = engine
+        .list_messages(&state.pool, &circle_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(msgs))
@@ -1709,6 +1776,238 @@ async fn p2p_circle_sync(
             Err(StatusCode::FORBIDDEN)
         }
     }
+}
+
+// --- Lantern & Bridge Handlers ---
+
+#[derive(Deserialize)]
+struct AttachLanternInput {
+    onion_address: String,
+    #[serde(default)]
+    auth_credential: String,
+}
+
+#[derive(Deserialize)]
+struct BridgeShareInput {
+    source_envelope_id: String,
+    target_circle_id: String,
+    bridger_name: String,
+    #[serde(default = "default_true")]
+    include_author: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct CreateIntroInput {
+    source_circle_id: String,
+    introduced_peer_id: String,
+    #[serde(default)]
+    note: String,
+    ttl_secs: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+struct CreateIntroOutput {
+    intro_uri: String,
+    expires_at: i64,
+    vouched_by: String,
+}
+
+#[derive(Deserialize)]
+struct VerifyIntroInput {
+    intro_uri: String,
+}
+
+async fn list_circle_lanterns_handler(
+    State(state): State<Arc<AppState>>,
+    Path(circle_id): Path<String>,
+) -> Result<Json<Vec<lantern::CircleLanternRecord>>, (StatusCode, String)> {
+    let list = lantern::list_circle_lanterns(&state.pool, &circle_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(list))
+}
+
+async fn attach_circle_lantern_handler(
+    State(state): State<Arc<AppState>>,
+    Path(circle_id): Path<String>,
+    Json(input): Json<AttachLanternInput>,
+) -> Result<Json<lantern::CircleLanternRecord>, (StatusCode, String)> {
+    let rec = lantern::attach_lantern_to_circle(
+        &state.pool,
+        &circle_id,
+        &input.onion_address,
+        &input.auth_credential,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(rec))
+}
+
+async fn bridge_share_handler(
+    State(state): State<Arc<AppState>>,
+    Path(source_circle_id): Path<String>,
+    Json(input): Json<BridgeShareInput>,
+) -> Result<Json<circles::CircleMessageRecord>, (StatusCode, String)> {
+    let (env, record, _) = {
+        let mut engine = state.circle_engine.lock().await;
+        engine
+            .bridge_share_message(
+                &state.pool,
+                &source_circle_id,
+                &input.source_envelope_id,
+                &input.target_circle_id,
+                &input.bridger_name,
+                input.include_author,
+            )
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+    };
+
+    fanout_circle_envelope(state, input.target_circle_id, env).await;
+    Ok(Json(record))
+}
+
+async fn create_vouched_intro_handler(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<CreateIntroInput>,
+) -> Result<Json<CreateIntroOutput>, (StatusCode, String)> {
+    let engine = state.circle_engine.lock().await;
+    let ttl = input.ttl_secs.unwrap_or(86_400 * 7);
+    let (intro, intro_uri) = engine
+        .create_vouched_introduction(
+            &state.pool,
+            &input.source_circle_id,
+            &input.introduced_peer_id,
+            &input.note,
+            ttl,
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(CreateIntroOutput {
+        intro_uri,
+        expires_at: intro.expires_at,
+        vouched_by: intro.vouched_by_peer_id,
+    }))
+}
+
+async fn verify_vouched_intro_handler(
+    Json(input): Json<VerifyIntroInput>,
+) -> Result<Json<bridges::VouchedIntroduction>, (StatusCode, String)> {
+    let intro = bridges::VouchedIntroduction::decode_uri(&input.intro_uri)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let now = chrono::Utc::now().timestamp();
+    intro
+        .verify(now)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(intro))
+}
+
+// --- Zero-Knowledge Lantern Relay Daemon (`--mode lantern`) ---
+
+async fn lantern_push_endpoint(
+    State(pool): State<SqlitePool>,
+    Json(req): Json<lantern::LanternPushRequest>,
+) -> Result<Json<lantern::LanternPushResponse>, StatusCode> {
+    let now = chrono::Utc::now().timestamp();
+    match lantern::handle_lantern_push(&pool, &req, now).await {
+        Ok(resp) => Ok(Json(resp)),
+        Err(reason) => {
+            println!("🚨 LANTERN: Rejected push for {}: {}", req.circle_tag, reason);
+            Err(StatusCode::FORBIDDEN)
+        }
+    }
+}
+
+async fn lantern_pull_endpoint(
+    State(pool): State<SqlitePool>,
+    Json(req): Json<lantern::LanternPullRequest>,
+) -> Result<Json<lantern::LanternPullResponse>, StatusCode> {
+    let now = chrono::Utc::now().timestamp();
+    match lantern::handle_lantern_pull(&pool, &req, now).await {
+        Ok(resp) => Ok(Json(resp)),
+        Err(reason) => {
+            println!("🚨 LANTERN: Rejected pull for {}: {}", req.circle_tag, reason);
+            Err(StatusCode::FORBIDDEN)
+        }
+    }
+}
+
+async fn run_lantern_relay() -> anyhow::Result<()> {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect("sqlite://lantern.db?mode=rwc")
+        .await?;
+    lantern::init_lantern_relay_tables(&pool).await?;
+
+    println!("---------------------------------------");
+    println!("🏮 HEARTH LANTERN — ZERO-KNOWLEDGE RELAY");
+    println!("---------------------------------------");
+    println!("✅ Mounted ./lantern.db (opaque encrypted blobs only; zero MLS keys)");
+    println!("🧅 Bootstrapping Tor...");
+
+    let tor_client = TorClient::create_bootstrapped(TorClientConfig::default()).await?;
+    let onion_config = tor_hsservice::config::OnionServiceConfigBuilder::default()
+        .nickname("hearth-lantern".parse().unwrap())
+        .build()
+        .map_err(|e| anyhow::anyhow!("Failed to build lantern onion config: {e}"))?;
+
+    let (onion_service, mut rend_requests) = tor_client.launch_onion_service(onion_config)?;
+    let onion_address = onion_service
+        .onion_name()
+        .map(|n| n.to_string().to_ascii_lowercase())
+        .unwrap_or_else(|| "Generating...".to_string());
+
+    let p2p_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let p2p_addr = p2p_listener.local_addr()?;
+
+    tokio::spawn(async move {
+        while let Some(rend_request) = rend_requests.next().await {
+            let p2p_addr = p2p_addr;
+            tokio::spawn(async move {
+                if let Ok(mut stream_requests) = rend_request.accept().await {
+                    while let Some(stream_request) = stream_requests.next().await {
+                        let p2p_addr = p2p_addr;
+                        tokio::spawn(async move {
+                            if let Ok(mut tor_stream) =
+                                stream_request.accept(Connected::new_empty()).await
+                            {
+                                if let Ok(mut local_stream) =
+                                    tokio::net::TcpStream::connect(p2p_addr).await
+                                {
+                                    let _ = tokio::io::copy_bidirectional(
+                                        &mut tor_stream,
+                                        &mut local_stream,
+                                    )
+                                    .await;
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    println!("---------------------------------------");
+    println!("🏮 Lantern Onion Address: {}", onion_address);
+    println!("   Attach this address to any Hearth Circle for offline relay.");
+    println!("---------------------------------------");
+
+    let lantern_app = Router::new()
+        .route("/api/v1/lantern/push", post(lantern_push_endpoint))
+        .route("/api/v1/lantern/pull", post(lantern_pull_endpoint))
+        .layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES))
+        .with_state(pool);
+
+    axum::serve(p2p_listener, lantern_app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    Ok(())
 }
 
 #[cfg(test)]

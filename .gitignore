@@ -4,6 +4,7 @@
 /identity.key
 /mls_store.json
 /mls_store.json.tmp
+/vault.salt
 /check_error.txt
 /errors.txt
 **/*.db
