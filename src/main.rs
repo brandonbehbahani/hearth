@@ -1,9 +1,10 @@
 use axum::{
-    extract::State,
-    Form,
-    response::IntoResponse,
-    routing::{get, post},
-    Router,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{header, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Form, Router,
 };
 use askama::Template;
 use serde::Deserialize;
@@ -12,7 +13,7 @@ use std::{net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use arti_client::{TorClient, TorClientConfig};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use futures::StreamExt;
 use std::fs;
@@ -24,6 +25,84 @@ use crypto_box::{SecretKey as EncSecretKey, PublicKey as EncPublicKey, ChaChaBox
 use chacha20poly1305::{ChaCha20Poly1305, Key as ChaChaKey, Nonce as ChaChaNonce};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use rand::RngCore;
+
+const IDENTITY_CARD_DOMAIN: &[u8] = b"hearth-identity-card-v1\0";
+const MESSAGE_SIG_DOMAIN: &[u8] = b"hearth-message-v1\0";
+const SYNC_PAYLOAD_DOMAIN: &[u8] = b"hearth-sync-v1\0";
+const MAX_SYNC_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+
+async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            content TEXT NOT NULL,
+            signature TEXT,
+            file_data BLOB,
+            file_name TEXT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+            is_encrypted BOOLEAN DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS peers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nickname TEXT NOT NULL,
+            onion_address TEXT NOT NULL UNIQUE,
+            public_key TEXT NOT NULL DEFAULT '',
+            signing_public_key TEXT NOT NULL DEFAULT '',
+            identity_seq INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS peer_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            peer_id INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            signature TEXT UNIQUE NOT NULL,
+            file_data BLOB,
+            file_name TEXT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+            is_encrypted BOOLEAN DEFAULT 0,
+            FOREIGN KEY(peer_id) REFERENCES peers(id)
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // --- Migrations for existing databases ---
+    // SQLite doesn't support ADD COLUMN IF NOT EXISTS, so we try and ignore errors
+    let _ = sqlx::query("ALTER TABLE messages ADD COLUMN is_encrypted BOOLEAN DEFAULT 0").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE peers ADD COLUMN public_key TEXT NOT NULL DEFAULT ''").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE peers ADD COLUMN signing_public_key TEXT NOT NULL DEFAULT ''").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE peers ADD COLUMN identity_seq INTEGER NOT NULL DEFAULT 0").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE peer_messages ADD COLUMN is_encrypted BOOLEAN DEFAULT 0").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE messages ADD COLUMN signature TEXT").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE messages ADD COLUMN file_data BLOB").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE messages ADD COLUMN file_name TEXT").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE peer_messages ADD COLUMN signature TEXT").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE peer_messages ADD COLUMN file_data BLOB").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE peer_messages ADD COLUMN file_name TEXT").execute(pool).await;
+
+    Ok(())
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
 
 
 // --- Identity Key Management ---
@@ -75,53 +154,7 @@ async fn main() -> anyhow::Result<()> {
         .connect(database_url)
         .await?;
 
-    sqlx::query(
-        r#"
-        CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            content TEXT NOT NULL,
-            signature TEXT,
-            file_data BLOB,
-            file_name TEXT,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-            is_encrypted BOOLEAN DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS peers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            nickname TEXT NOT NULL,
-            onion_address TEXT NOT NULL UNIQUE,
-            public_key TEXT NOT NULL DEFAULT ''
-        );
-        CREATE TABLE IF NOT EXISTS peer_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            peer_id INTEGER NOT NULL,
-            content TEXT NOT NULL,
-            signature TEXT UNIQUE NOT NULL,
-            file_data BLOB,
-            file_name TEXT,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-            is_encrypted BOOLEAN DEFAULT 0,
-            FOREIGN KEY(peer_id) REFERENCES peers(id)
-        );
-        "#,
-    )
-    .execute(&pool)
-    .await?;
-
-    // --- Migrations for existing databases ---
-    let _ = sqlx::query("ALTER TABLE messages ADD COLUMN is_encrypted BOOLEAN DEFAULT 0").execute(&pool).await;
-    let _ = sqlx::query("ALTER TABLE peers ADD COLUMN public_key TEXT NOT NULL DEFAULT ''").execute(&pool).await;
-    let _ = sqlx::query("ALTER TABLE peer_messages ADD COLUMN is_encrypted BOOLEAN DEFAULT 0").execute(&pool).await;
-
-
-    // --- Migrations for existing databases ---
-    // SQLite doesn't support ADD COLUMN IF NOT EXISTS, so we try and ignore errors
-    let _ = sqlx::query("ALTER TABLE messages ADD COLUMN signature TEXT").execute(&pool).await;
-    let _ = sqlx::query("ALTER TABLE messages ADD COLUMN file_data BLOB").execute(&pool).await;
-    let _ = sqlx::query("ALTER TABLE messages ADD COLUMN file_name TEXT").execute(&pool).await;
-    let _ = sqlx::query("ALTER TABLE peer_messages ADD COLUMN signature TEXT").execute(&pool).await;
-    let _ = sqlx::query("ALTER TABLE peer_messages ADD COLUMN file_data BLOB").execute(&pool).await;
-    let _ = sqlx::query("ALTER TABLE peer_messages ADD COLUMN file_name TEXT").execute(&pool).await;
+    init_db(&pool).await?;
 
     // --- Cleanup invalid peers from previous sessions ---
     let _ = sqlx::query("DELETE FROM peers WHERE onion_address = 'onion_address_123.onion'")
@@ -133,12 +166,8 @@ async fn main() -> anyhow::Result<()> {
     println!("---------------------------------------");
     println!("✅ Database mounted: ./chat.db");
 
-    // --- Identity Key ---
-    // --- Identity Key ---
-    // --- Identity Key ---
     let signing_key = get_or_create_identity();
     let encryption_key = get_or_create_encryption_key();
-
 
     // --- Tor Integration ---
     println!("🧅 Bootstrapping Tor (this may take a while)...");
@@ -153,28 +182,32 @@ async fn main() -> anyhow::Result<()> {
         .expect("Failed to build onion service config");
 
     let (onion_service, mut rend_requests) = tor_client.launch_onion_service(onion_config)?;
-    
+
     let onion_address = onion_service
         .onion_name()
-        .map(|name| name.to_string())
+        .map(|name| name.to_string().to_ascii_lowercase())
         .unwrap_or_else(|| "Generating...".to_string());
 
     println!("---------------------------------------");
     println!("🧅 Onion Service: {}", onion_address);
     println!("---------------------------------------");
 
+    // Bind dedicated internal P2P listener so Tor ONLY reaches /api/sync
+    // and never exposes the local UI (/messages, /send, /connect, /peer/:id).
+    let p2p_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let p2p_addr = p2p_listener.local_addr()?;
+
     // Background task to handle incoming Tor connections
-    let local_addr: SocketAddr = ([127, 0, 0, 1], 3000).into();
     tokio::spawn(async move {
         while let Some(rend_request) = rend_requests.next().await {
-            let local_addr = local_addr;
+            let p2p_addr = p2p_addr;
             tokio::spawn(async move {
                 if let Ok(mut stream_requests) = rend_request.accept().await {
                     while let Some(stream_request) = stream_requests.next().await {
-                        let local_addr = local_addr;
+                        let p2p_addr = p2p_addr;
                         tokio::spawn(async move {
                             if let Ok(mut tor_stream) = stream_request.accept(Connected::new_empty()).await {
-                                if let Ok(mut local_stream) = tokio::net::TcpStream::connect(local_addr).await {
+                                if let Ok(mut local_stream) = tokio::net::TcpStream::connect(p2p_addr).await {
                                     let _ = tokio::io::copy_bidirectional(&mut tor_stream, &mut local_stream).await;
                                 }
                             }
@@ -194,7 +227,6 @@ async fn main() -> anyhow::Result<()> {
         encryption_key,
     });
 
-
     // --- Sync Worker ---
     let sync_state = app_state.clone();
     tokio::spawn(async move {
@@ -202,7 +234,7 @@ async fn main() -> anyhow::Result<()> {
         loop {
             interval.tick().await;
             println!("🔄 ZEN SYNC: Starting sync cycle...");
-            
+
             let peers = sqlx::query_as::<_, Peer>("SELECT * FROM peers")
                 .fetch_all(&sync_state.pool)
                 .await
@@ -212,49 +244,24 @@ async fn main() -> anyhow::Result<()> {
                 let state = sync_state.clone();
                 let peer_nick = peer.nickname.clone();
                 let peer_onion = peer.onion_address.clone();
-                
+
                 tokio::spawn(async move {
                     println!("🔄 SYNC: Connecting to {} ({})...", peer_nick, peer_onion);
-                    
+
                     match state.tor_client.connect((peer_onion.clone(), 80)).await {
                         Ok(mut stream) => {
-                            // Fetch messages to gossip (ours + others)
-                            let gossip_messages = sqlx::query_as::<_, MessageGossipRow>(
-                                r#"
-                                SELECT content, timestamp, signature, file_data, file_name, is_encrypted, ? as author_onion 
-                                FROM messages 
-                                UNION ALL
-                                SELECT pm.content, pm.timestamp, pm.signature, pm.file_data, pm.file_name, pm.is_encrypted, p.onion_address as author_onion
-                                FROM peer_messages pm
-                                JOIN peers p ON pm.peer_id = p.id
-                                ORDER BY timestamp DESC LIMIT 50
-                                "#
+                            let sync_payload = build_sync_payload(
+                                &state.pool,
+                                &state.onion_address,
+                                &state.signing_key,
+                                &state.encryption_key,
                             )
-                            .bind(&state.onion_address)
-                            .fetch_all(&state.pool)
-                            .await
-                            .unwrap_or_default();
+                            .await;
 
-                            use base64::prelude::*;
-                            let sync_messages: Vec<MessageSync> = gossip_messages.into_iter().map(|m| {
-                                MessageSync {
-                                    content: m.content,
-                                    timestamp: m.timestamp,
-                                    signature: m.signature,
-                                    file_data_base64: m.file_data.map(|d| BASE64_STANDARD.encode(d)),
-                                    file_name: m.file_name,
-                                    author_onion: m.author_onion,
-                                    is_encrypted: m.is_encrypted,
-                                }
-                            }).collect();
-
-                            let sync_payload = SyncPayload {
-                                onion_address: state.onion_address.clone(),
-                                public_key: hex::encode(state.encryption_key.public_key().as_bytes()),
-                                messages: sync_messages,
+                            let body = match serde_json::to_string(&sync_payload) {
+                                Ok(b) => b,
+                                Err(_) => return,
                             };
-
-                            let body = serde_json::to_string(&sync_payload).unwrap();
                             let content_length = body.len();
 
                             let request = format!(
@@ -279,57 +286,38 @@ async fn main() -> anyhow::Result<()> {
                                 return;
                             }
 
-                            // Minimal HTTP response "parsing" (just looking for body after \r\n\r\n)
+                            if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
+                                let status_line = response.lines().next().unwrap_or("empty response");
+                                println!("⚠️ SYNC: {} rejected sync ({})", peer_nick, status_line);
+                                return;
+                            }
+
                             if let Some(json_start) = response.find("\r\n\r\n") {
                                 let body = &response[json_start + 4..];
-                                if let Ok(resp_payload) = serde_json::from_str::<SyncPayload>(body) {
-                                    for msg in resp_payload.messages {
-                                        // 1. Check if it's our own message (loopback)
-                                        if msg.author_onion == state.onion_address {
-                                            continue;
-                                        }
-
-                                        // 2. Resolve Peer ID (Auto-Discovery)
-                                        let author_peer = sqlx::query_as::<_, Peer>("SELECT * FROM peers WHERE onion_address = ?")
-                                            .bind(&msg.author_onion)
-                                            .fetch_optional(&state.pool)
-                                            .await
-                                            .unwrap_or(None);
-
-                                        let peer_id = match author_peer {
-                                            Some(p) => p.id,
-                                            None => {
-                                                // Auto-create peer
-                                                let short_nick = format!("{}...", &msg.author_onion[0..12]);
-                                                let res = sqlx::query("INSERT INTO peers (nickname, onion_address) VALUES (?, ?)")
-                                                    .bind(&short_nick)
-                                                    .bind(&msg.author_onion)
-                                                    .execute(&state.pool)
-                                                    .await;
-                                                
-                                                match res {
-                                                    Ok(r) => r.last_insert_rowid(),
-                                                    Err(_) => continue, // Skip if failed to create peer
-                                                }
-                                            }
-                                        };
-
-                                        let file_data = msg.file_data_base64.as_ref()
-                                            .and_then(|b64| BASE64_STANDARD.decode(b64).ok());
-
-                                        let _ = sqlx::query(
-                                            "INSERT OR IGNORE INTO peer_messages (peer_id, content, signature, timestamp, file_data, file_name) VALUES (?, ?, ?, ?, ?, ?)"
+                                match serde_json::from_str::<SyncPayload>(body) {
+                                    Ok(resp_payload) => {
+                                        match process_incoming_sync(
+                                            &state.pool,
+                                            &state.onion_address,
+                                            &resp_payload,
+                                            Some(&peer_onion),
                                         )
-                                        .bind(peer_id)
-                                        .bind(msg.content)
-                                        .bind(msg.signature)
-                                        .bind(msg.timestamp)
-                                        .bind(file_data)
-                                        .bind(msg.file_name)
-                                        .execute(&state.pool)
-                                        .await;
+                                        .await
+                                        {
+                                            Ok(stats) => {
+                                                println!(
+                                                    "✅ SYNC: Synced with {} (accepted: {}, rejected: {})",
+                                                    peer_nick, stats.accepted, stats.rejected
+                                                );
+                                            }
+                                            Err(err) => {
+                                                println!("🚨 SECURITY: Rejected sync response from {}: {}", peer_nick, err);
+                                            }
+                                        }
                                     }
-                                    println!("✅ SYNC: Successfully synced with {}", peer_nick);
+                                    Err(e) => {
+                                        println!("❌ SYNC: Invalid JSON response from {}: {}", peer_nick, e);
+                                    }
                                 }
                             }
                         }
@@ -342,24 +330,45 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let app = Router::new()
+    let ui_app = Router::new()
         .route("/", get(index))
         .route("/messages", get(get_messages))
         .route("/send", post(send_message))
         .route("/connect", post(connect_peer))
         .route("/peer-list", get(get_peer_list))
-        .route("/api/sync", post(sync_messages))
+        .route("/peer/:id", delete(delete_peer))
         .nest_service("/assets", ServeDir::new("assets"))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(app_state.clone());
+
+    let p2p_app = Router::new()
+        .route("/api/sync", post(sync_messages))
+        .layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES))
         .with_state(app_state);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
-    println!("✅ UI Live at: http://{}", addr);
+    let ui_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+    println!("✅ UI Live at: http://{} (local only)", ui_addr);
+    println!("✅ P2P Sync bound internally on {} (Tor-facing /api/sync only)", p2p_addr);
     println!("---------------------------------------");
 
-    let listener = TcpListener::bind(addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let ui_listener = TcpListener::bind(ui_addr).await?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let mut ui_shutdown = shutdown_rx.clone();
+    let mut p2p_shutdown = shutdown_rx;
+
+    tokio::try_join!(
+        axum::serve(ui_listener, ui_app).with_graceful_shutdown(async move {
+            let _ = ui_shutdown.wait_for(|&v| v).await;
+        }),
+        axum::serve(p2p_listener, p2p_app).with_graceful_shutdown(async move {
+            let _ = p2p_shutdown.wait_for(|&v| v).await;
+        }),
+    )?;
 
     Ok(())
 }
@@ -469,18 +478,17 @@ impl Message {
     }
 }
 
-#[derive(FromRow, serde::Serialize, Clone)]
+#[derive(FromRow, serde::Serialize, Clone, Debug)]
 struct Peer {
     id: i64,
     nickname: String,
     onion_address: String,
     #[sqlx(default)]
     public_key: String,
-}
-
-#[derive(Deserialize)]
-struct CreateMessage {
-    content: String,
+    #[sqlx(default)]
+    signing_public_key: String,
+    #[sqlx(default)]
+    identity_seq: i64,
 }
 
 #[derive(Deserialize)]
@@ -605,10 +613,12 @@ async fn get_messages(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                          // Decrypt Key
                          let my_box = EncBox::new(&eph_pk, &state.encryption_key);
                          let key_bytes_vec = my_box.decrypt(&key_nonce, enc_key.as_slice()).ok()?;
+                         if key_bytes_vec.len() != 32 { return None; }
                          let key_bytes = ChaChaKey::from_slice(&key_bytes_vec);
 
                          // Decrypt Payload
                          let nonce_bytes = BASE64_STANDARD.decode(&enc_msg.nonce).ok()?;
+                         if nonce_bytes.len() != 12 { return None; }
                          let nonce = ChaChaNonce::from_slice(&nonce_bytes);
                          let ciphertext = BASE64_STANDARD.decode(&enc_msg.ciphertext).ok()?;
 
@@ -668,7 +678,6 @@ async fn send_message(
 
     if !content.trim().is_empty() || file_data.is_some() {
         use base64::prelude::*;
-        use ed25519_dalek::Signer;
 
         // 1. Prepare Inner Message
         let inner = InnerMessage {
@@ -708,11 +717,13 @@ async fn send_message(
 
         // Fetch Recipients (All Peers + Self)
         let mut targets = sqlx::query_as::<_, Peer>("SELECT * FROM peers").fetch_all(&state.pool).await.unwrap_or_default();
-        targets.push(Peer { 
-            id: 0, 
-            nickname: "ME".to_string(), 
-            onion_address: state.onion_address.clone(), 
-            public_key: hex::encode(state.encryption_key.public_key().as_bytes()) 
+        targets.push(Peer {
+            id: 0,
+            nickname: "ME".to_string(),
+            onion_address: state.onion_address.clone(),
+            public_key: hex::encode(state.encryption_key.public_key().as_bytes()),
+            signing_public_key: hex::encode(state.signing_key.verifying_key().to_bytes()),
+            identity_seq: 1,
         });
 
         for peer in targets {
@@ -738,14 +749,23 @@ async fn send_message(
         };
 
         let final_content = serde_json::to_string(&encrypted_msg).unwrap();
+        let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-        // Sign the encrypted payload
-        let signature = state.signing_key.sign(final_content.as_bytes()).to_bytes();
-        let sig_hex = hex::encode(signature);
-        
-        let result = sqlx::query("INSERT INTO messages (content, signature, file_data, file_name, is_encrypted) VALUES (?, ?, ?, ?, ?)")
+        // Sign the encrypted payload along with author, timestamp, and metadata
+        let sig_hex = sign_message_record(
+            &state.signing_key,
+            &state.onion_address,
+            &final_content,
+            &timestamp,
+            true,
+            None,
+            None,
+        );
+
+        let result = sqlx::query("INSERT INTO messages (content, signature, timestamp, file_data, file_name, is_encrypted) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(final_content)
             .bind(sig_hex)
+            .bind(timestamp)
             .bind(None::<Vec<u8>>) // Clear plaintext metadata
             .bind(None::<String>)
             .bind(true)
@@ -760,7 +780,159 @@ async fn send_message(
     ""
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+fn push_len_prefixed(buf: &mut Vec<u8>, data: &[u8]) {
+    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    buf.extend_from_slice(data);
+}
+
+fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(s).ok()?;
+    bytes.try_into().ok()
+}
+
+fn decode_hex_64(s: &str) -> Option<[u8; 64]> {
+    let bytes = hex::decode(s).ok()?;
+    bytes.try_into().ok()
+}
+
+fn parse_verifying_key(hex_pk: &str) -> Result<VerifyingKey, &'static str> {
+    let pk_bytes = decode_hex_32(hex_pk).ok_or("invalid signing public key hex/length")?;
+    VerifyingKey::from_bytes(&pk_bytes).map_err(|_| "invalid ed25519 verifying key")
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Debug, PartialEq, Eq)]
+struct IdentityCard {
+    onion_address: String,
+    signing_public_key: String,
+    encryption_public_key: String,
+    seq: u64,
+    signature: String,
+}
+
+impl IdentityCard {
+    fn canonical_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(IDENTITY_CARD_DOMAIN);
+        push_len_prefixed(&mut buf, self.onion_address.as_bytes());
+        push_len_prefixed(&mut buf, self.signing_public_key.as_bytes());
+        push_len_prefixed(&mut buf, self.encryption_public_key.as_bytes());
+        buf.extend_from_slice(&self.seq.to_be_bytes());
+        buf
+    }
+
+    fn sign(
+        onion_address: &str,
+        signing_key: &SigningKey,
+        encryption_pk_bytes: &[u8; 32],
+        seq: u64,
+    ) -> Self {
+        let mut card = Self {
+            onion_address: onion_address.trim().to_ascii_lowercase(),
+            signing_public_key: hex::encode(signing_key.verifying_key().to_bytes()),
+            encryption_public_key: hex::encode(encryption_pk_bytes),
+            seq,
+            signature: String::new(),
+        };
+        let sig = signing_key.sign(&card.canonical_bytes()).to_bytes();
+        card.signature = hex::encode(sig);
+        card
+    }
+
+    fn verify(&self) -> Result<VerifyingKey, &'static str> {
+        if !is_valid_onion_address(&self.onion_address)
+            || self.onion_address != self.onion_address.to_ascii_lowercase()
+        {
+            return Err("invalid or non-canonical onion address in identity card");
+        }
+        if self.seq == 0 {
+            return Err("identity card sequence must be >= 1");
+        }
+        let verifying_key = parse_verifying_key(&self.signing_public_key)?;
+        if decode_hex_32(&self.encryption_public_key).is_none() {
+            return Err("invalid encryption public key in identity card");
+        }
+        let sig_bytes = decode_hex_64(&self.signature).ok_or("invalid identity card signature hex")?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        verifying_key
+            .verify_strict(&self.canonical_bytes(), &signature)
+            .map_err(|_| "identity card signature verification failed")?;
+        Ok(verifying_key)
+    }
+}
+
+fn message_canonical_bytes(
+    author_onion: &str,
+    content: &str,
+    timestamp: &str,
+    is_encrypted: bool,
+    file_name: Option<&str>,
+    file_data_base64: Option<&str>,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(content.len() + 128);
+    buf.extend_from_slice(MESSAGE_SIG_DOMAIN);
+    push_len_prefixed(&mut buf, author_onion.as_bytes());
+    push_len_prefixed(&mut buf, content.as_bytes());
+    push_len_prefixed(&mut buf, timestamp.as_bytes());
+    buf.push(u8::from(is_encrypted));
+    match file_name {
+        Some(name) => {
+            buf.push(1);
+            push_len_prefixed(&mut buf, name.as_bytes());
+        }
+        None => buf.push(0),
+    }
+    match file_data_base64 {
+        Some(b64) => {
+            buf.push(1);
+            push_len_prefixed(&mut buf, b64.as_bytes());
+        }
+        None => buf.push(0),
+    }
+    buf
+}
+
+fn sign_message_record(
+    signing_key: &SigningKey,
+    author_onion: &str,
+    content: &str,
+    timestamp: &str,
+    is_encrypted: bool,
+    file_name: Option<&str>,
+    file_data_base64: Option<&str>,
+) -> String {
+    let canonical = message_canonical_bytes(
+        author_onion,
+        content,
+        timestamp,
+        is_encrypted,
+        file_name,
+        file_data_base64,
+    );
+    hex::encode(signing_key.sign(&canonical).to_bytes())
+}
+
+fn verify_message_record(verifying_key: &VerifyingKey, msg: &MessageSync) -> Result<(), &'static str> {
+    if !is_valid_onion_address(&msg.author_onion)
+        || msg.author_onion != msg.author_onion.to_ascii_lowercase()
+    {
+        return Err("invalid author onion address");
+    }
+    let sig_bytes = decode_hex_64(&msg.signature).ok_or("invalid message signature hex")?;
+    let signature = Signature::from_bytes(&sig_bytes);
+    let canonical = message_canonical_bytes(
+        &msg.author_onion,
+        &msg.content,
+        &msg.timestamp,
+        msg.is_encrypted,
+        msg.file_name.as_deref(),
+        msg.file_data_base64.as_deref(),
+    );
+    verifying_key
+        .verify_strict(&canonical, &signature)
+        .map_err(|_| "message signature verification failed")
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Debug)]
 struct MessageSync {
     content: String,
     timestamp: String,
@@ -771,97 +943,230 @@ struct MessageSync {
     is_encrypted: bool,
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(serde::Deserialize, serde::Serialize, Clone, Debug)]
 struct SyncPayload {
-    onion_address: String,
-    public_key: String, 
+    identity_card: IdentityCard,
     messages: Vec<MessageSync>,
+    payload_signature: String,
 }
 
-async fn sync_messages(
-    State(state): State<Arc<AppState>>,
-    axum::Json(payload): axum::Json<SyncPayload>,
-) -> impl IntoResponse {
+impl SyncPayload {
+    fn canonical_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(SYNC_PAYLOAD_DOMAIN);
+        let card_bytes = self.identity_card.canonical_bytes();
+        push_len_prefixed(&mut buf, &card_bytes);
+        push_len_prefixed(&mut buf, self.identity_card.signature.as_bytes());
+        buf.extend_from_slice(&(self.messages.len() as u32).to_be_bytes());
+        for msg in &self.messages {
+            let msg_bytes = message_canonical_bytes(
+                &msg.author_onion,
+                &msg.content,
+                &msg.timestamp,
+                msg.is_encrypted,
+                msg.file_name.as_deref(),
+                msg.file_data_base64.as_deref(),
+            );
+            push_len_prefixed(&mut buf, &msg_bytes);
+            push_len_prefixed(&mut buf, msg.signature.as_bytes());
+        }
+        buf
+    }
+
+    fn sign(identity_card: IdentityCard, messages: Vec<MessageSync>, signing_key: &SigningKey) -> Self {
+        let mut payload = Self {
+            identity_card,
+            messages,
+            payload_signature: String::new(),
+        };
+        let sig = signing_key.sign(&payload.canonical_bytes()).to_bytes();
+        payload.payload_signature = hex::encode(sig);
+        payload
+    }
+
+    fn verify(&self) -> Result<VerifyingKey, &'static str> {
+        let verifying_key = self.identity_card.verify()?;
+        let sig_bytes =
+            decode_hex_64(&self.payload_signature).ok_or("invalid sync payload signature hex")?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        verifying_key
+            .verify_strict(&self.canonical_bytes(), &signature)
+            .map_err(|_| "sync payload signature verification failed")?;
+        Ok(verifying_key)
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SyncStats {
+    accepted: usize,
+    rejected: usize,
+}
+
+/// Verify caller identity card, enforce strict key pinning for known peers only
+/// (no open auto-discovery), verify every message signature, and store valid messages.
+async fn process_incoming_sync(
+    pool: &SqlitePool,
+    my_onion: &str,
+    payload: &SyncPayload,
+    expected_sender_onion: Option<&str>,
+) -> Result<SyncStats, &'static str> {
     use base64::prelude::*;
 
-    // 0. Update Peer Public Key
-    let _ = sqlx::query("UPDATE peers SET public_key = ? WHERE onion_address = ?")
-        .bind(&payload.public_key)
-        .bind(&payload.onion_address)
-        .execute(&state.pool)
-        .await;
+    // 1. Verify self-signed IdentityCard and signed SyncPayload envelope
+    payload.verify()?;
 
-    // 1. Find or create peer
+    let sender_onion = &payload.identity_card.onion_address;
+    if let Some(expected) = expected_sender_onion {
+        if sender_onion != expected {
+            return Err("identity card onion address does not match dialed peer");
+        }
+    }
 
+    // 2. Caller MUST already be an explicitly added peer (no open auto-discovery)
+    let sender_peer = sqlx::query_as::<_, Peer>("SELECT * FROM peers WHERE onion_address = ?")
+        .bind(sender_onion)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| "database error looking up peer")?
+        .ok_or("unknown peer rejected")?;
 
-    // Accept messages regardless of who sent the payload (GOSSIP)
-    for msg in payload.messages {
-        // 1. Check if it's our own message (loopback)
-        if msg.author_onion == state.onion_address {
-             continue;
+    // 3. Enforce strict Ed25519 signing key pinning + monotonic sequence numbers
+    let card = &payload.identity_card;
+    if sender_peer.signing_public_key.is_empty() {
+        // Trust-On-First-Use (TOFU) pin on first verified IdentityCard
+        sqlx::query(
+            "UPDATE peers SET signing_public_key = ?, public_key = ?, identity_seq = ? WHERE id = ?",
+        )
+        .bind(&card.signing_public_key)
+        .bind(&card.encryption_public_key)
+        .bind(card.seq as i64)
+        .bind(sender_peer.id)
+        .execute(pool)
+        .await
+        .map_err(|_| "database error pinning peer identity")?;
+    } else {
+        if sender_peer.signing_public_key != card.signing_public_key {
+            return Err("pinned signing key mismatch (possible impersonation)");
+        }
+        let stored_seq = sender_peer.identity_seq.max(0) as u64;
+        if card.seq < stored_seq {
+            return Err("stale identity card sequence");
+        } else if card.seq == stored_seq {
+            if sender_peer.public_key != card.encryption_public_key {
+                return Err("encryption key mismatch at same identity sequence");
+            }
+        } else {
+            // Authenticated encryption key rotation signed by the pinned Ed25519 key
+            sqlx::query("UPDATE peers SET public_key = ?, identity_seq = ? WHERE id = ?")
+                .bind(&card.encryption_public_key)
+                .bind(card.seq as i64)
+                .bind(sender_peer.id)
+                .execute(pool)
+                .await
+                .map_err(|_| "database error rotating peer encryption key")?;
+        }
+    }
+
+    // 4. Verify and store messages only from known, key-pinned peers
+    let mut stats = SyncStats::default();
+    for msg in &payload.messages {
+        if msg.author_onion == my_onion {
+            continue;
         }
 
-        // 2. Resolve Peer ID (Auto-Discovery)
+        if !is_valid_onion_address(&msg.author_onion)
+            || msg.author_onion != msg.author_onion.to_ascii_lowercase()
+        {
+            stats.rejected += 1;
+            continue;
+        }
+
         let author_peer = sqlx::query_as::<_, Peer>("SELECT * FROM peers WHERE onion_address = ?")
             .bind(&msg.author_onion)
-            .fetch_optional(&state.pool)
+            .fetch_optional(pool)
             .await
             .unwrap_or(None);
 
-        let peer_id = match author_peer {
-            Some(p) => p.id,
-            None => {
-                // Auto-create peer
-                let short_nick = format!("{}...", &msg.author_onion[0..12]);
-                let res = sqlx::query("INSERT INTO peers (nickname, onion_address) VALUES (?, ?)")
-                    .bind(&short_nick)
-                    .bind(&msg.author_onion)
-                    .execute(&state.pool)
-                    .await;
-                
-                match res {
-                    Ok(r) => r.last_insert_rowid(),
-                    Err(_) => continue, // Skip if failed to create peer
-                }
-            }
+        let Some(author_peer) = author_peer else {
+            // Do NOT auto-create peers from gossip
+            stats.rejected += 1;
+            continue;
         };
 
-        let file_data = msg.file_data_base64.as_ref()
+        if author_peer.signing_public_key.is_empty() {
+            stats.rejected += 1;
+            continue;
+        }
+
+        let Ok(author_vk) = parse_verifying_key(&author_peer.signing_public_key) else {
+            stats.rejected += 1;
+            continue;
+        };
+
+        if verify_message_record(&author_vk, msg).is_err() {
+            println!(
+                "🚨 SECURITY: Rejected message with invalid signature claiming author {}",
+                msg.author_onion
+            );
+            stats.rejected += 1;
+            continue;
+        }
+
+        let file_data = msg
+            .file_data_base64
+            .as_ref()
             .and_then(|b64| BASE64_STANDARD.decode(b64).ok());
 
-        let _ = sqlx::query(
-            "INSERT OR IGNORE INTO peer_messages (peer_id, content, signature, timestamp, file_data, file_name, is_encrypted) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO peer_messages (peer_id, content, signature, timestamp, file_data, file_name, is_encrypted) VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(peer_id)
-        .bind(msg.content)
-        .bind(msg.signature)
-        .bind(msg.timestamp)
+        .bind(author_peer.id)
+        .bind(&msg.content)
+        .bind(&msg.signature)
+        .bind(&msg.timestamp)
         .bind(file_data)
-        .bind(msg.file_name)
+        .bind(&msg.file_name)
         .bind(msg.is_encrypted)
-        .execute(&state.pool)
+        .execute(pool)
         .await;
+
+        if res.is_ok() {
+            stats.accepted += 1;
+        } else {
+            stats.rejected += 1;
+        }
     }
 
-    // 2. Return our messages (GOSSIP: Send ours AND theirs)
+    Ok(stats)
+}
+
+async fn build_sync_payload(
+    pool: &SqlitePool,
+    my_onion: &str,
+    signing_key: &SigningKey,
+    encryption_key: &EncSecretKey,
+) -> SyncPayload {
+    use base64::prelude::*;
+
     let gossip_messages = sqlx::query_as::<_, MessageGossipRow>(
         r#"
-        SELECT content, timestamp, signature, file_data, file_name, is_encrypted, ? as author_onion 
-        FROM messages 
+        SELECT content, timestamp, signature, file_data, file_name, is_encrypted, ? as author_onion
+        FROM messages
         UNION ALL
         SELECT pm.content, pm.timestamp, pm.signature, pm.file_data, pm.file_name, pm.is_encrypted, p.onion_address as author_onion
         FROM peer_messages pm
         JOIN peers p ON pm.peer_id = p.id
         ORDER BY timestamp DESC LIMIT 50
-        "#
+        "#,
     )
-    .bind(&state.onion_address)
-    .fetch_all(&state.pool)
+    .bind(my_onion)
+    .fetch_all(pool)
     .await
     .unwrap_or_default();
 
-    let sync_messages: Vec<MessageSync> = gossip_messages.into_iter().map(|m| {
-        MessageSync {
+    let sync_messages: Vec<MessageSync> = gossip_messages
+        .into_iter()
+        .map(|m| MessageSync {
             content: m.content,
             timestamp: m.timestamp,
             signature: m.signature,
@@ -869,24 +1174,65 @@ async fn sync_messages(
             file_name: m.file_name,
             author_onion: m.author_onion,
             is_encrypted: m.is_encrypted,
-        }
-    }).collect();
+        })
+        .collect();
 
-    let response_payload = SyncPayload {
-        onion_address: state.onion_address.clone(),
-        public_key: hex::encode(state.encryption_key.public_key().as_bytes()),
-        messages: sync_messages,
-    };
+    let card = IdentityCard::sign(
+        my_onion,
+        signing_key,
+        encryption_key.public_key().as_bytes(),
+        1,
+    );
+    SyncPayload::sign(card, sync_messages, signing_key)
+}
 
-    axum::Json(response_payload)
+async fn sync_messages(
+    State(state): State<Arc<AppState>>,
+    axum::Json(payload): axum::Json<SyncPayload>,
+) -> Result<axum::Json<SyncPayload>, StatusCode> {
+    if let Err(reason) =
+        process_incoming_sync(&state.pool, &state.onion_address, &payload, None).await
+    {
+        println!(
+            "🚨 SECURITY: Rejected incoming /api/sync from {}: {}",
+            payload.identity_card.onion_address, reason
+        );
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let response_payload = build_sync_payload(
+        &state.pool,
+        &state.onion_address,
+        &state.signing_key,
+        &state.encryption_key,
+    )
+    .await;
+
+    Ok(axum::Json(response_payload))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_valid_onion_address, normalize_onion_address};
+    use super::*;
 
     // 56 base32 chars, the length of a real Tor v3 onion host.
     const HOST: &str = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd";
+    const HOST_B: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad";
+    const HOST_C: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbd";
+
+    async fn test_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        init_db(&pool).await.expect("init_db");
+        pool
+    }
+
+    fn keypair(seed: u8) -> (SigningKey, EncSecretKey) {
+        (SigningKey::from_bytes(&[seed; 32]), EncSecretKey::from([seed.wrapping_add(100); 32]))
+    }
 
     #[test]
     fn accepts_v3_address() {
@@ -924,5 +1270,249 @@ mod tests {
             host.push(bad);
             assert!(!is_valid_onion_address(&format!("{host}.onion")), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn identity_card_sign_and_verify_rejects_tampering() {
+        let (sk, enc) = keypair(1);
+        let onion = format!("{HOST}.onion");
+        let card = IdentityCard::sign(&onion, &sk, enc.public_key().as_bytes(), 1);
+        assert!(card.verify().is_ok());
+
+        let mut tampered_enc = card.clone();
+        tampered_enc.encryption_public_key = hex::encode([9u8; 32]);
+        assert!(tampered_enc.verify().is_err());
+
+        let mut tampered_seq = card.clone();
+        tampered_seq.seq = 2;
+        assert!(tampered_seq.verify().is_err());
+
+        let zero_seq = IdentityCard::sign(&onion, &sk, enc.public_key().as_bytes(), 0);
+        assert!(zero_seq.verify().is_err());
+    }
+
+    #[test]
+    fn message_signature_binds_content_timestamp_and_author() {
+        let (sk, _) = keypair(2);
+        let vk = sk.verifying_key();
+        let author = format!("{HOST}.onion");
+        let ts = "2026-12-19 00:00:00".to_string();
+        let content = "{\"ciphertext\":\"abc\"}".to_string();
+        let sig = sign_message_record(&sk, &author, &content, &ts, true, None, None);
+
+        let msg = MessageSync {
+            content,
+            timestamp: ts,
+            signature: sig,
+            file_data_base64: None,
+            file_name: None,
+            author_onion: author,
+            is_encrypted: true,
+        };
+        assert!(verify_message_record(&vk, &msg).is_ok());
+
+        let mut bad_content = msg.clone();
+        bad_content.content.push('x');
+        assert!(verify_message_record(&vk, &bad_content).is_err());
+
+        let mut bad_ts = msg.clone();
+        bad_ts.timestamp = "2026-12-19 00:00:01".to_string();
+        assert!(verify_message_record(&vk, &bad_ts).is_err());
+
+        let mut bad_enc_flag = msg.clone();
+        bad_enc_flag.is_encrypted = false;
+        assert!(verify_message_record(&vk, &bad_enc_flag).is_err());
+
+        let mut bad_author = msg.clone();
+        bad_author.author_onion = format!("{HOST_B}.onion");
+        assert!(verify_message_record(&vk, &bad_author).is_err());
+    }
+
+    #[tokio::test]
+    async fn sync_rejects_unknown_peer_and_never_auto_discovers() {
+        let pool = test_pool().await;
+        let my_onion = format!("{HOST}.onion");
+        let stranger_onion = format!("{HOST_B}.onion");
+        let (stranger_sk, stranger_enc) = keypair(10);
+
+        let card = IdentityCard::sign(&stranger_onion, &stranger_sk, stranger_enc.public_key().as_bytes(), 1);
+        let payload = SyncPayload::sign(card, vec![], &stranger_sk);
+
+        let res = process_incoming_sync(&pool, &my_onion, &payload, None).await;
+        assert_eq!(res, Err("unknown peer rejected"));
+
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM peers")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 0);
+    }
+
+    #[tokio::test]
+    async fn sync_pins_identity_and_blocks_impersonation_overwrite() {
+        let pool = test_pool().await;
+        let my_onion = format!("{HOST}.onion");
+        let alice_onion = format!("{HOST_B}.onion");
+        let (alice_sk, alice_enc_1) = keypair(20);
+        let (_, alice_enc_2) = keypair(21);
+        let (attacker_sk, attacker_enc) = keypair(99);
+
+        sqlx::query("INSERT INTO peers (nickname, onion_address) VALUES (?, ?)")
+            .bind("Alice")
+            .bind(&alice_onion)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // First contact pins Alice's Ed25519 signing key + X25519 encryption key
+        let card1 = IdentityCard::sign(&alice_onion, &alice_sk, alice_enc_1.public_key().as_bytes(), 1);
+        let payload1 = SyncPayload::sign(card1.clone(), vec![], &alice_sk);
+        assert!(process_incoming_sync(&pool, &my_onion, &payload1, None).await.is_ok());
+
+        // Attacker with different signing key tries to overwrite Alice's public key
+        let fake_card = IdentityCard::sign(&alice_onion, &attacker_sk, attacker_enc.public_key().as_bytes(), 2);
+        let fake_payload = SyncPayload::sign(fake_card, vec![], &attacker_sk);
+        assert_eq!(
+            process_incoming_sync(&pool, &my_onion, &fake_payload, None).await,
+            Err("pinned signing key mismatch (possible impersonation)")
+        );
+
+        // Alice's pinned keys are untouched
+        let peer: Peer = sqlx::query_as("SELECT * FROM peers WHERE onion_address = ?")
+            .bind(&alice_onion)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(peer.signing_public_key, hex::encode(alice_sk.verifying_key().to_bytes()));
+        assert_eq!(peer.public_key, hex::encode(alice_enc_1.public_key().as_bytes()));
+        assert_eq!(peer.identity_seq, 1);
+
+        // Legitimate rotation signed by Alice's pinned key with seq = 2 succeeds
+        let card2 = IdentityCard::sign(&alice_onion, &alice_sk, alice_enc_2.public_key().as_bytes(), 2);
+        let payload2 = SyncPayload::sign(card2, vec![], &alice_sk);
+        assert!(process_incoming_sync(&pool, &my_onion, &payload2, None).await.is_ok());
+
+        let rotated: Peer = sqlx::query_as("SELECT * FROM peers WHERE onion_address = ?")
+            .bind(&alice_onion)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rotated.public_key, hex::encode(alice_enc_2.public_key().as_bytes()));
+        assert_eq!(rotated.identity_seq, 2);
+
+        // Stale seq = 1 replay is rejected
+        assert_eq!(
+            process_incoming_sync(&pool, &my_onion, &payload1, None).await,
+            Err("stale identity card sequence")
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_verifies_messages_preserves_is_encrypted_and_blocks_forgeries() {
+        let pool = test_pool().await;
+        let my_onion = format!("{HOST}.onion");
+        let alice_onion = format!("{HOST_B}.onion");
+        let carol_onion = format!("{HOST_C}.onion");
+        let (alice_sk, alice_enc) = keypair(30);
+        let (carol_sk, _) = keypair(31);
+
+        sqlx::query("INSERT INTO peers (nickname, onion_address) VALUES (?, ?)")
+            .bind("Alice")
+            .bind(&alice_onion)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let ts = "2026-12-19 01:02:03".to_string();
+        let valid_content = "{\"ciphertext\":\"valid\"}".to_string();
+        let valid_sig = sign_message_record(&alice_sk, &alice_onion, &valid_content, &ts, true, None, None);
+
+        let valid_msg = MessageSync {
+            content: valid_content,
+            timestamp: ts.clone(),
+            signature: valid_sig,
+            file_data_base64: None,
+            file_name: None,
+            author_onion: alice_onion.clone(),
+            is_encrypted: true,
+        };
+
+        let mut forged_msg = valid_msg.clone();
+        forged_msg.content = "{\"ciphertext\":\"tampered\"}".to_string();
+
+        let stranger_content = "{\"ciphertext\":\"stranger\"}".to_string();
+        let stranger_sig = sign_message_record(&carol_sk, &carol_onion, &stranger_content, &ts, true, None, None);
+        let stranger_msg = MessageSync {
+            content: stranger_content,
+            timestamp: ts,
+            signature: stranger_sig,
+            file_data_base64: None,
+            file_name: None,
+            author_onion: carol_onion,
+            is_encrypted: true,
+        };
+
+        let card = IdentityCard::sign(&alice_onion, &alice_sk, alice_enc.public_key().as_bytes(), 1);
+        let payload = SyncPayload::sign(card, vec![valid_msg, forged_msg, stranger_msg], &alice_sk);
+
+        let stats = process_incoming_sync(&pool, &my_onion, &payload, Some(&alice_onion))
+            .await
+            .expect("sync should succeed");
+        assert_eq!(stats, SyncStats { accepted: 1, rejected: 2 });
+
+        // Verify stored message preserved is_encrypted = true
+        let stored: Vec<(String, bool)> =
+            sqlx::query_as("SELECT content, is_encrypted FROM peer_messages")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, vec![("{\"ciphertext\":\"valid\"}".to_string(), true)]);
+
+        // Carol was NOT auto-added to peers
+        let peer_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM peers")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(peer_count.0, 1);
+    }
+
+    #[tokio::test]
+    async fn sync_rejects_mismatched_dialed_peer_and_tampered_payload_signature() {
+        let pool = test_pool().await;
+        let my_onion = format!("{HOST}.onion");
+        let alice_onion = format!("{HOST_B}.onion");
+        let other_onion = format!("{HOST_C}.onion");
+        let (alice_sk, alice_enc) = keypair(40);
+
+        sqlx::query("INSERT INTO peers (nickname, onion_address) VALUES (?, ?)")
+            .bind("Alice")
+            .bind(&alice_onion)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let card = IdentityCard::sign(&alice_onion, &alice_sk, alice_enc.public_key().as_bytes(), 1);
+        let mut payload = SyncPayload::sign(card, vec![], &alice_sk);
+
+        // Dialed peer mismatch rejected
+        assert_eq!(
+            process_incoming_sync(&pool, &my_onion, &payload, Some(&other_onion)).await,
+            Err("identity card onion address does not match dialed peer")
+        );
+
+        // Tampering payload messages invalidates payload_signature
+        payload.messages.push(MessageSync {
+            content: "injected".to_string(),
+            timestamp: "2026-12-19 00:00:00".to_string(),
+            signature: "00".repeat(64),
+            file_data_base64: None,
+            file_name: None,
+            author_onion: alice_onion.clone(),
+            is_encrypted: true,
+        });
+        assert_eq!(
+            process_incoming_sync(&pool, &my_onion, &payload, Some(&alice_onion)).await,
+            Err("sync payload signature verification failed")
+        );
     }
 }
