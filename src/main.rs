@@ -1,10 +1,12 @@
+mod circles;
+
 use axum::{
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
-    Form, Router,
+    Form, Json, Router,
 };
 use askama::Template;
 use serde::Deserialize;
@@ -80,6 +82,8 @@ async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let _ = sqlx::query("ALTER TABLE peer_messages ADD COLUMN signature TEXT").execute(pool).await;
     let _ = sqlx::query("ALTER TABLE peer_messages ADD COLUMN file_data BLOB").execute(pool).await;
     let _ = sqlx::query("ALTER TABLE peer_messages ADD COLUMN file_name TEXT").execute(pool).await;
+
+    circles::init_circle_tables(pool).await?;
 
     Ok(())
 }
@@ -219,12 +223,23 @@ async fn main() -> anyhow::Result<()> {
     });
 
     // --- Build App with Onion Address in State ---
+    let circle_engine = circles::CircleEngine::new(
+        onion_address.clone(),
+        signing_key.clone(),
+        Some(circles::default_mls_store_path()),
+    )
+    .map_err(|e| anyhow::anyhow!("Failed to initialize Circle MLS engine: {e}"))?;
+
+    println!("🛡️ MLS Ciphersuite: {:?}", circles::CIRCLE_CIPHERSUITE);
+    println!("🆔 Peer ID: {}", circle_engine.peer_id());
+
     let app_state = Arc::new(AppState {
         pool,
         onion_address: onion_address.clone(),
         tor_client: tor_client.clone(),
         signing_key,
         encryption_key,
+        circle_engine: Arc::new(tokio::sync::Mutex::new(circle_engine)),
     });
 
     // --- Sync Worker ---
@@ -337,12 +352,22 @@ async fn main() -> anyhow::Result<()> {
         .route("/connect", post(connect_peer))
         .route("/peer-list", get(get_peer_list))
         .route("/peer/:id", delete(delete_peer))
+        .route("/circles", get(list_circles_handler).post(create_circle_handler))
+        .route("/circles/join", post(join_circle_handler))
+        .route("/circles/:id/invite", post(create_circle_invite_handler))
+        .route(
+            "/circles/:id/messages",
+            get(list_circle_messages_handler).post(send_circle_message_handler),
+        )
+        .route("/circles/:id/remove", post(remove_circle_member_handler))
         .nest_service("/assets", ServeDir::new("assets"))
         .layer(middleware::from_fn(security_headers))
         .with_state(app_state.clone());
 
     let p2p_app = Router::new()
         .route("/api/sync", post(sync_messages))
+        .route("/api/v1/circle/join", post(p2p_circle_join))
+        .route("/api/v1/circle/envelope", post(p2p_circle_envelope))
         .layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES))
         .with_state(app_state);
 
@@ -407,6 +432,7 @@ struct AppState {
     tor_client: TorClient<PreferredRuntime>,
     signing_key: SigningKey,
     encryption_key: EncSecretKey,
+    circle_engine: Arc<tokio::sync::Mutex<circles::CircleEngine>>,
 }
 
 #[derive(Template)]
@@ -544,7 +570,7 @@ async fn connect_peer(
 
 /// Tor v3 onion address check: exactly 56 base32 characters (`a-z`, `2-7`,
 /// either case) followed by `.onion` (case-insensitive).
-fn is_valid_onion_address(addr: &str) -> bool {
+pub(crate) fn is_valid_onion_address(addr: &str) -> bool {
     if addr.len() != 62 || !addr.is_ascii() {
         return false;
     }
@@ -780,22 +806,22 @@ async fn send_message(
     ""
 }
 
-fn push_len_prefixed(buf: &mut Vec<u8>, data: &[u8]) {
+pub(crate) fn push_len_prefixed(buf: &mut Vec<u8>, data: &[u8]) {
     buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
     buf.extend_from_slice(data);
 }
 
-fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
     let bytes = hex::decode(s).ok()?;
     bytes.try_into().ok()
 }
 
-fn decode_hex_64(s: &str) -> Option<[u8; 64]> {
+pub(crate) fn decode_hex_64(s: &str) -> Option<[u8; 64]> {
     let bytes = hex::decode(s).ok()?;
     bytes.try_into().ok()
 }
 
-fn parse_verifying_key(hex_pk: &str) -> Result<VerifyingKey, &'static str> {
+pub(crate) fn parse_verifying_key(hex_pk: &str) -> Result<VerifyingKey, &'static str> {
     let pk_bytes = decode_hex_32(hex_pk).ok_or("invalid signing public key hex/length")?;
     VerifyingKey::from_bytes(&pk_bytes).map_err(|_| "invalid ed25519 verifying key")
 }
@@ -1209,6 +1235,300 @@ async fn sync_messages(
     .await;
 
     Ok(axum::Json(response_payload))
+}
+
+// --- Multi-Circle & MemberVouch HTTP Handlers ---
+
+#[derive(serde::Serialize)]
+struct CircleWithMembers {
+    #[serde(flatten)]
+    circle: circles::CircleSummary,
+    members: Vec<circles::CircleMemberInfo>,
+}
+
+#[derive(Deserialize)]
+struct CreateCircleInput {
+    name: String,
+    display_name: String,
+}
+
+#[derive(Deserialize)]
+struct CreateInviteInput {
+    ttl_secs: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+struct CreateInviteOutput {
+    invite_uri: String,
+    expires_at: i64,
+    vouched_by: String,
+}
+
+#[derive(Deserialize)]
+struct JoinCircleInput {
+    invite_uri: String,
+    display_name: String,
+}
+
+#[derive(Deserialize)]
+struct SendCircleMessageInput {
+    author_name: String,
+    content: String,
+    #[serde(default)]
+    shareable: bool,
+}
+
+#[derive(Deserialize)]
+struct RemoveCircleMemberInput {
+    peer_id: String,
+}
+
+async fn tor_post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+    tor_client: &TorClient<PreferredRuntime>,
+    peer_onion: &str,
+    path: &str,
+    payload: &Req,
+) -> Result<Resp, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+    let mut stream = tor_client
+        .connect((peer_onion.to_string(), 80))
+        .await
+        .map_err(|e| format!("Tor connect failed: {e}"))?;
+
+    let request = format!(
+        "POST {path} HTTP/1.1\r\n\
+        Host: {peer_onion}\r\n\
+        Content-Type: application/json\r\n\
+        Content-Length: {}\r\n\
+        Connection: close\r\n\
+        \r\n\
+        {body}",
+        body.len()
+    );
+
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| format!("Tor write failed: {e}"))?;
+
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .await
+        .map_err(|e| format!("Tor read failed: {e}"))?;
+
+    if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
+        let status_line = response.lines().next().unwrap_or("empty response");
+        return Err(format!("peer rejected request: {status_line}"));
+    }
+
+    let json_start = response
+        .find("\r\n\r\n")
+        .ok_or("malformed HTTP response from peer")?;
+    serde_json::from_str::<Resp>(&response[json_start + 4..])
+        .map_err(|e| format!("invalid JSON from peer: {e}"))
+}
+
+async fn fanout_circle_envelope(
+    state: Arc<AppState>,
+    circle_id: String,
+    envelope: circles::CircleEnvelopeWire,
+) {
+    let my_onion = state.onion_address.clone();
+    let members = circles::CircleEngine::list_members(&state.pool, &circle_id)
+        .await
+        .unwrap_or_default();
+
+    for member in members {
+        if member.status != "active" || member.onion_address == my_onion {
+            continue;
+        }
+        let tor = state.tor_client.clone();
+        let env = envelope.clone();
+        let target = member.onion_address;
+        tokio::spawn(async move {
+            let _ = tor_post_json::<_, serde_json::Value>(
+                &tor,
+                &target,
+                "/api/v1/circle/envelope",
+                &env,
+            )
+            .await;
+        });
+    }
+}
+
+async fn list_circles_handler(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<CircleWithMembers>>, (StatusCode, String)> {
+    let summaries = circles::CircleEngine::list_circles(&state.pool)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let mut out = Vec::with_capacity(summaries.len());
+    for circle in summaries {
+        let members = circles::CircleEngine::list_members(&state.pool, &circle.circle_id)
+            .await
+            .unwrap_or_default();
+        out.push(CircleWithMembers { circle, members });
+    }
+    Ok(Json(out))
+}
+
+async fn create_circle_handler(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<CreateCircleInput>,
+) -> Result<Json<circles::CircleSummary>, (StatusCode, String)> {
+    let mut engine = state.circle_engine.lock().await;
+    let summary = engine
+        .create_circle(&state.pool, &input.name, &input.display_name)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(summary))
+}
+
+async fn create_circle_invite_handler(
+    State(state): State<Arc<AppState>>,
+    Path(circle_id): Path<String>,
+    Json(input): Json<CreateInviteInput>,
+) -> Result<Json<CreateInviteOutput>, (StatusCode, String)> {
+    let engine = state.circle_engine.lock().await;
+    let ttl = input.ttl_secs.unwrap_or(86_400);
+    let (invite, invite_uri) = engine
+        .create_invite(&state.pool, &circle_id, ttl)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(CreateInviteOutput {
+        invite_uri,
+        expires_at: invite.expires_at,
+        vouched_by: invite.inviter_peer_id,
+    }))
+}
+
+async fn join_circle_handler(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<JoinCircleInput>,
+) -> Result<Json<circles::CircleSummary>, (StatusCode, String)> {
+    let invite = circles::CircleInvite::decode_uri(&input.invite_uri)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let join_req = {
+        let mut engine = state.circle_engine.lock().await;
+        engine
+            .build_join_request(&invite, &input.display_name)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+    };
+
+    let join_resp: circles::CircleJoinResponse = tor_post_json(
+        &state.tor_client,
+        &invite.inviter_onion,
+        "/api/v1/circle/join",
+        &join_req,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+
+    let summary = {
+        let mut engine = state.circle_engine.lock().await;
+        engine
+            .complete_join(&state.pool, &invite, &join_resp)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+    };
+
+    Ok(Json(summary))
+}
+
+async fn list_circle_messages_handler(
+    State(state): State<Arc<AppState>>,
+    Path(circle_id): Path<String>,
+) -> Result<Json<Vec<circles::CircleMessageRecord>>, (StatusCode, String)> {
+    let msgs = circles::CircleEngine::list_messages(&state.pool, &circle_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(msgs))
+}
+
+async fn send_circle_message_handler(
+    State(state): State<Arc<AppState>>,
+    Path(circle_id): Path<String>,
+    Json(input): Json<SendCircleMessageInput>,
+) -> Result<Json<circles::CircleMessageRecord>, (StatusCode, String)> {
+    let (env, record) = {
+        let mut engine = state.circle_engine.lock().await;
+        engine
+            .send_message(
+                &state.pool,
+                &circle_id,
+                &input.author_name,
+                &input.content,
+                input.shareable,
+            )
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+    };
+
+    fanout_circle_envelope(state, circle_id, env).await;
+    Ok(Json(record))
+}
+
+async fn remove_circle_member_handler(
+    State(state): State<Arc<AppState>>,
+    Path(circle_id): Path<String>,
+    Json(input): Json<RemoveCircleMemberInput>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let commit_env = {
+        let mut engine = state.circle_engine.lock().await;
+        engine
+            .remove_member(&state.pool, &circle_id, &input.peer_id)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+    };
+
+    fanout_circle_envelope(state, circle_id, commit_env).await;
+    Ok(StatusCode::OK)
+}
+
+async fn p2p_circle_join(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<circles::CircleJoinRequest>,
+) -> Result<Json<circles::CircleJoinResponse>, StatusCode> {
+    let resp = {
+        let mut engine = state.circle_engine.lock().await;
+        match engine.accept_join_request(&state.pool, &req).await {
+            Ok(resp) => resp,
+            Err(reason) => {
+                println!(
+                    "🚨 SECURITY: Rejected /api/v1/circle/join from {}: {}",
+                    req.invitee_onion, reason
+                );
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+    };
+
+    // Fan out the MLS Add Commit to existing Circle members so they advance epochs
+    fanout_circle_envelope(state, resp.circle_id.clone(), resp.commit_envelope.clone()).await;
+    Ok(Json(resp))
+}
+
+async fn p2p_circle_envelope(
+    State(state): State<Arc<AppState>>,
+    Json(env): Json<circles::CircleEnvelopeWire>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let mut engine = state.circle_engine.lock().await;
+    match engine.process_envelope(&state.pool, &env).await {
+        Ok(_) => Ok(Json(serde_json::json!({ "status": "ok" }))),
+        Err(reason) => {
+            println!(
+                "🚨 SECURITY: Rejected /api/v1/circle/envelope for circle {}: {}",
+                env.circle_id, reason
+            );
+            Err(StatusCode::FORBIDDEN)
+        }
+    }
 }
 
 #[cfg(test)]

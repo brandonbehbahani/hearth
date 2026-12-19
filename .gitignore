@@ -2,6 +2,8 @@
 /chat.db
 /encryption.key
 /identity.key
+/mls_store.json
+/mls_store.json.tmp
 /check_error.txt
 /errors.txt
 **/*.db

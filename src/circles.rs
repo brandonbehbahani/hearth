@@ -1,0 +1,1652 @@
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+use base64::prelude::*;
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use openmls::prelude::*;
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_memory_storage::MemoryStorage;
+use openmls_rust_crypto::RustCrypto;
+use openmls_traits::OpenMlsProvider;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, SqlitePool};
+use tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
+
+use crate::{decode_hex_32, decode_hex_64, is_valid_onion_address, parse_verifying_key, push_len_prefixed};
+
+/// Hybrid Post-Quantum MLS Ciphersuite:
+/// - Key Encapsulation: X-Wing (ML-KEM-768 + X25519 hybrid)
+/// - AEAD: ChaCha20-Poly1305 (256-bit key)
+/// - Hash/KDF: SHA-384
+/// - Signatures: ML-DSA-44 (NIST FIPS 204)
+pub const CIRCLE_CIPHERSUITE: Ciphersuite =
+    Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+
+pub const DEFAULT_TRUST_POLICY: &str = "member_vouch";
+pub const INVITE_URI_PREFIX: &str = "hearth://circle-invite/v1/";
+
+const PEER_ID_DOMAIN: &[u8] = b"hearth-peer-v1\0";
+const INVITE_ID_DOMAIN: &[u8] = b"hearth-invite-id-v1\0";
+const INVITE_SIG_DOMAIN: &[u8] = b"hearth-circle-invite-v1\0";
+const JOIN_REQ_SIG_DOMAIN: &[u8] = b"hearth-circle-join-req-v1\0";
+const JOIN_RESP_SIG_DOMAIN: &[u8] = b"hearth-circle-join-resp-v1\0";
+const ENVELOPE_ID_DOMAIN: &[u8] = b"hearth-envelope-v1\0";
+const MLS_SIGNER_PUB_KEY_ID: &[u8] = b"hearth-local-mls-mldsa44-pk-v1";
+
+const PADDING_BUCKETS: [usize; 5] = [1024, 4096, 16384, 65536, 524_288];
+
+/// Derive a stable, transport-independent PeerId from an Ed25519 verifying key.
+pub fn derive_peer_id(ed25519_pk_bytes: &[u8; 32]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(PEER_ID_DOMAIN);
+    hasher.update(ed25519_pk_bytes);
+    hex::encode(hasher.finalize().as_bytes())
+}
+
+pub fn derive_invite_id(invite_secret_hex: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(INVITE_ID_DOMAIN);
+    hasher.update(invite_secret_hex.as_bytes());
+    hex::encode(hasher.finalize().as_bytes())
+}
+
+pub fn compute_envelope_id(
+    circle_id: &str,
+    epoch: u64,
+    kind: &str,
+    parents: &[String],
+    mls_ciphertext: &[u8],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(ENVELOPE_ID_DOMAIN);
+    let mut buf = Vec::with_capacity(128);
+    push_len_prefixed(&mut buf, circle_id.as_bytes());
+    buf.extend_from_slice(&epoch.to_be_bytes());
+    push_len_prefixed(&mut buf, kind.as_bytes());
+    buf.extend_from_slice(&(parents.len() as u32).to_be_bytes());
+    for p in parents {
+        push_len_prefixed(&mut buf, p.as_bytes());
+    }
+    hasher.update(&buf);
+    hasher.update(&(mls_ciphertext.len() as u32).to_be_bytes());
+    hasher.update(mls_ciphertext);
+    hex::encode(hasher.finalize().as_bytes())
+}
+
+/// Pad an inner plaintext payload into fixed size buckets so wire ciphertexts
+/// resist traffic-size analysis.
+pub fn pad_to_bucket(plaintext: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    let required = 4usize
+        .checked_add(plaintext.len())
+        .ok_or("payload too large")?;
+    let bucket = PADDING_BUCKETS
+        .iter()
+        .copied()
+        .find(|&b| b >= required)
+        .ok_or("payload exceeds maximum 512 KiB bucket")?;
+
+    let mut out = vec![0u8; bucket];
+    out[..4].copy_from_slice(&(plaintext.len() as u32).to_be_bytes());
+    out[4..4 + plaintext.len()].copy_from_slice(plaintext);
+    Ok((out, bucket))
+}
+
+pub fn unpad_from_bucket(padded: &[u8]) -> Result<&[u8], String> {
+    if padded.len() < 4 {
+        return Err("padded payload too short".into());
+    }
+    let len = u32::from_be_bytes(padded[..4].try_into().unwrap()) as usize;
+    if 4 + len > padded.len() {
+        return Err("invalid padded payload length".into());
+    }
+    Ok(&padded[4..4 + len])
+}
+
+/// Initialize the Multi-Circle, MemberVouch, Envelope DAG, and Lantern tables.
+pub async fn init_circle_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS circles (
+            circle_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            trust_policy TEXT NOT NULL DEFAULT 'member_vouch',
+            ciphersuite TEXT NOT NULL,
+            current_epoch INTEGER NOT NULL DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS circle_members (
+            circle_id TEXT NOT NULL,
+            peer_id TEXT NOT NULL,
+            onion_address TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            signing_public_key TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'member',
+            vouched_by TEXT NOT NULL,
+            joined_epoch INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active',
+            PRIMARY KEY (circle_id, peer_id),
+            FOREIGN KEY(circle_id) REFERENCES circles(circle_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS circle_invites (
+            invite_id TEXT PRIMARY KEY,
+            circle_id TEXT NOT NULL,
+            vouched_by TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            redeemed_by TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(circle_id) REFERENCES circles(circle_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS circle_envelopes (
+            envelope_id TEXT PRIMARY KEY,
+            circle_id TEXT NOT NULL,
+            epoch INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            parents_json TEXT NOT NULL DEFAULT '[]',
+            mls_ciphertext BLOB NOT NULL,
+            padded_bucket INTEGER NOT NULL DEFAULT 0,
+            received_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(circle_id) REFERENCES circles(circle_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS circle_messages (
+            envelope_id TEXT PRIMARY KEY,
+            circle_id TEXT NOT NULL,
+            author_peer_id TEXT NOT NULL,
+            author_name TEXT NOT NULL,
+            content TEXT NOT NULL,
+            client_timestamp TEXT NOT NULL,
+            epoch INTEGER NOT NULL,
+            shareable BOOLEAN NOT NULL DEFAULT 0,
+            FOREIGN KEY(circle_id) REFERENCES circles(circle_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS lanterns (
+            lantern_id TEXT PRIMARY KEY,
+            circle_id TEXT NOT NULL,
+            onion_address TEXT NOT NULL,
+            auth_credential TEXT NOT NULL DEFAULT '',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(circle_id) REFERENCES circles(circle_id) ON DELETE CASCADE
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+/// Custom OpenMLS Provider wrapping RustCrypto + persistent MemoryStorage.
+pub struct HearthMlsProvider {
+    crypto: RustCrypto,
+    storage: MemoryStorage,
+    persistence_path: Option<PathBuf>,
+}
+
+impl HearthMlsProvider {
+    pub fn open(persistence_path: Option<PathBuf>) -> Result<Self, String> {
+        let mut storage = MemoryStorage::default();
+        if let Some(ref path) = persistence_path {
+            if path.exists() {
+                let file = File::open(path).map_err(|e| format!("failed to open MLS store: {e}"))?;
+                storage
+                    .load_from_file(&file)
+                    .map_err(|e| format!("failed to load MLS store: {e}"))?;
+            }
+        }
+        Ok(Self {
+            crypto: RustCrypto::default(),
+            storage,
+            persistence_path,
+        })
+    }
+
+    pub fn persist(&self) -> Result<(), String> {
+        let Some(ref path) = self.persistence_path else {
+            return Ok(());
+        };
+        let tmp_path = path.with_extension("json.tmp");
+        {
+            let file = File::create(&tmp_path)
+                .map_err(|e| format!("failed to create temp MLS store: {e}"))?;
+            self.storage
+                .save_to_file(&file)
+                .map_err(|e| format!("failed to write MLS store: {e}"))?;
+        }
+        // Atomic-style replace on Windows/Unix
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp_path, path).map_err(|e| format!("failed to commit MLS store: {e}"))?;
+        Ok(())
+    }
+}
+
+impl OpenMlsProvider for HearthMlsProvider {
+    type CryptoProvider = RustCrypto;
+    type RandProvider = RustCrypto;
+    type StorageProvider = MemoryStorage;
+
+    fn storage(&self) -> &Self::StorageProvider {
+        &self.storage
+    }
+
+    fn crypto(&self) -> &Self::CryptoProvider {
+        &self.crypto
+    }
+
+    fn rand(&self) -> &Self::RandProvider {
+        &self.crypto
+    }
+}
+
+/// Identity payload embedded inside every MLS BasicCredential leaf node,
+/// cryptographically binding MLS membership to Hearth's Ed25519 PeerId & .onion.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PeerCredentialIdentity {
+    pub peer_id: String,
+    pub onion_address: String,
+    pub ed25519_pk: String,
+}
+
+impl PeerCredentialIdentity {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_valid_onion_address(&self.onion_address)
+            || self.onion_address != self.onion_address.to_ascii_lowercase()
+        {
+            return Err("invalid onion address in MLS credential".into());
+        }
+        let pk_bytes = decode_hex_32(&self.ed25519_pk).ok_or("invalid ed25519 pk in credential")?;
+        let expected_id = derive_peer_id(&pk_bytes);
+        if self.peer_id != expected_id {
+            return Err("peer_id does not match ed25519_pk in MLS credential".into());
+        }
+        Ok(())
+    }
+}
+
+/// Out-of-band single-use signed MemberVouch invite (`hearth://circle-invite/v1/...`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CircleInvite {
+    pub circle_id: String,
+    pub circle_name: String,
+    pub trust_policy: String,
+    pub inviter_peer_id: String,
+    pub inviter_onion: String,
+    pub inviter_signing_pk: String,
+    pub invite_secret: String,
+    pub expires_at: i64,
+    pub signature: String,
+}
+
+impl CircleInvite {
+    fn canonical_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(INVITE_SIG_DOMAIN);
+        push_len_prefixed(&mut buf, self.circle_id.as_bytes());
+        push_len_prefixed(&mut buf, self.circle_name.as_bytes());
+        push_len_prefixed(&mut buf, self.trust_policy.as_bytes());
+        push_len_prefixed(&mut buf, self.inviter_peer_id.as_bytes());
+        push_len_prefixed(&mut buf, self.inviter_onion.as_bytes());
+        push_len_prefixed(&mut buf, self.inviter_signing_pk.as_bytes());
+        push_len_prefixed(&mut buf, self.invite_secret.as_bytes());
+        buf.extend_from_slice(&self.expires_at.to_be_bytes());
+        buf
+    }
+
+    pub fn sign(mut self, signing_key: &SigningKey) -> Self {
+        let sig = signing_key.sign(&self.canonical_bytes()).to_bytes();
+        self.signature = hex::encode(sig);
+        self
+    }
+
+    pub fn verify(&self, now_unix: i64) -> Result<VerifyingKey, String> {
+        if now_unix > self.expires_at {
+            return Err("invite has expired".into());
+        }
+        if !is_valid_onion_address(&self.inviter_onion)
+            || self.inviter_onion != self.inviter_onion.to_ascii_lowercase()
+        {
+            return Err("invalid inviter onion address".into());
+        }
+        if decode_hex_32(&self.circle_id).is_none() {
+            return Err("invalid circle_id".into());
+        }
+        if decode_hex_32(&self.invite_secret).is_none() {
+            return Err("invalid invite_secret".into());
+        }
+        let pk_bytes = decode_hex_32(&self.inviter_signing_pk).ok_or("invalid inviter signing pk")?;
+        if self.inviter_peer_id != derive_peer_id(&pk_bytes) {
+            return Err("inviter_peer_id mismatch".into());
+        }
+        let vk = parse_verifying_key(&self.inviter_signing_pk).map_err(|e| e.to_string())?;
+        let sig_bytes = decode_hex_64(&self.signature).ok_or("invalid invite signature hex")?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        vk.verify_strict(&self.canonical_bytes(), &sig)
+            .map_err(|_| "invite signature verification failed".to_string())?;
+        Ok(vk)
+    }
+
+    pub fn encode_uri(&self) -> Result<String, String> {
+        let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "{}{}",
+            INVITE_URI_PREFIX,
+            BASE64_URL_SAFE_NO_PAD.encode(json)
+        ))
+    }
+
+    pub fn decode_uri(uri: &str) -> Result<Self, String> {
+        let trimmed = uri.trim();
+        let encoded = trimmed
+            .strip_prefix(INVITE_URI_PREFIX)
+            .ok_or("invite URI must start with hearth://circle-invite/v1/")?;
+        let bytes = BASE64_URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| "invalid base64url in invite URI")?;
+        serde_json::from_slice(&bytes).map_err(|_| "invalid invite JSON payload".into())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CircleJoinRequest {
+    pub circle_id: String,
+    pub invite_secret: String,
+    pub invitee_peer_id: String,
+    pub invitee_onion: String,
+    pub invitee_display_name: String,
+    pub invitee_signing_pk: String,
+    pub mls_key_package_b64: String,
+    pub signature: String,
+}
+
+impl CircleJoinRequest {
+    fn canonical_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(JOIN_REQ_SIG_DOMAIN);
+        push_len_prefixed(&mut buf, self.circle_id.as_bytes());
+        push_len_prefixed(&mut buf, self.invite_secret.as_bytes());
+        push_len_prefixed(&mut buf, self.invitee_peer_id.as_bytes());
+        push_len_prefixed(&mut buf, self.invitee_onion.as_bytes());
+        push_len_prefixed(&mut buf, self.invitee_display_name.as_bytes());
+        push_len_prefixed(&mut buf, self.invitee_signing_pk.as_bytes());
+        push_len_prefixed(&mut buf, self.mls_key_package_b64.as_bytes());
+        buf
+    }
+
+    pub fn sign(mut self, signing_key: &SigningKey) -> Self {
+        let sig = signing_key.sign(&self.canonical_bytes()).to_bytes();
+        self.signature = hex::encode(sig);
+        self
+    }
+
+    pub fn verify(&self) -> Result<VerifyingKey, String> {
+        if !is_valid_onion_address(&self.invitee_onion)
+            || self.invitee_onion != self.invitee_onion.to_ascii_lowercase()
+        {
+            return Err("invalid invitee onion address".into());
+        }
+        if self.invitee_display_name.trim().is_empty() {
+            return Err("display name cannot be empty".into());
+        }
+        let pk_bytes = decode_hex_32(&self.invitee_signing_pk).ok_or("invalid invitee pk")?;
+        if self.invitee_peer_id != derive_peer_id(&pk_bytes) {
+            return Err("invitee peer_id mismatch".into());
+        }
+        let vk = parse_verifying_key(&self.invitee_signing_pk).map_err(|e| e.to_string())?;
+        let sig_bytes = decode_hex_64(&self.signature).ok_or("invalid join request signature hex")?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        vk.verify_strict(&self.canonical_bytes(), &sig)
+            .map_err(|_| "join request signature verification failed".to_string())?;
+        Ok(vk)
+    }
+}
+
+#[derive(FromRow, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CircleMemberInfo {
+    pub circle_id: String,
+    pub peer_id: String,
+    pub onion_address: String,
+    pub display_name: String,
+    pub signing_public_key: String,
+    pub role: String,
+    pub vouched_by: String,
+    pub joined_epoch: i64,
+    pub status: String,
+}
+
+#[derive(FromRow, Serialize, Deserialize, Clone, Debug)]
+pub struct CircleSummary {
+    pub circle_id: String,
+    pub name: String,
+    pub trust_policy: String,
+    pub ciphersuite: String,
+    pub current_epoch: i64,
+}
+
+#[derive(FromRow, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CircleMessageRecord {
+    pub envelope_id: String,
+    pub circle_id: String,
+    pub author_peer_id: String,
+    pub author_name: String,
+    pub content: String,
+    pub client_timestamp: String,
+    pub epoch: i64,
+    pub shareable: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CircleEnvelopeWire {
+    pub envelope_id: String,
+    pub circle_id: String,
+    pub epoch: u64,
+    pub kind: String, // "commit" | "app_message"
+    pub parents: Vec<String>,
+    pub mls_ciphertext_b64: String,
+    pub padded_bucket: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CircleJoinResponse {
+    pub circle_id: String,
+    pub circle_name: String,
+    pub trust_policy: String,
+    pub vouched_by_peer_id: String,
+    pub inviter_onion: String,
+    pub inviter_signing_pk: String,
+    pub mls_welcome_b64: String,
+    pub commit_envelope: CircleEnvelopeWire,
+    pub joined_epoch: u64,
+    pub members: Vec<CircleMemberInfo>,
+    pub signature: String,
+}
+
+impl CircleJoinResponse {
+    fn canonical_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(JOIN_RESP_SIG_DOMAIN);
+        push_len_prefixed(&mut buf, self.circle_id.as_bytes());
+        push_len_prefixed(&mut buf, self.circle_name.as_bytes());
+        push_len_prefixed(&mut buf, self.trust_policy.as_bytes());
+        push_len_prefixed(&mut buf, self.vouched_by_peer_id.as_bytes());
+        push_len_prefixed(&mut buf, self.inviter_onion.as_bytes());
+        push_len_prefixed(&mut buf, self.inviter_signing_pk.as_bytes());
+        push_len_prefixed(&mut buf, self.mls_welcome_b64.as_bytes());
+        push_len_prefixed(&mut buf, self.commit_envelope.envelope_id.as_bytes());
+        buf.extend_from_slice(&self.joined_epoch.to_be_bytes());
+        buf
+    }
+
+    pub fn sign(mut self, signing_key: &SigningKey) -> Self {
+        let sig = signing_key.sign(&self.canonical_bytes()).to_bytes();
+        self.signature = hex::encode(sig);
+        self
+    }
+
+    pub fn verify(&self, expected_inviter_pk: &str) -> Result<(), String> {
+        if self.inviter_signing_pk != expected_inviter_pk {
+            return Err("join response inviter key does not match invite".into());
+        }
+        let vk = parse_verifying_key(&self.inviter_signing_pk).map_err(|e| e.to_string())?;
+        let sig_bytes = decode_hex_64(&self.signature).ok_or("invalid join response signature")?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        vk.verify_strict(&self.canonical_bytes(), &sig)
+            .map_err(|_| "join response signature verification failed".to_string())
+    }
+}
+
+/// Encrypted payload inside MLS ApplicationMessage.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct CircleInnerMessage {
+    author_peer_id: String,
+    author_name: String,
+    content: String,
+    client_timestamp: String,
+    shareable: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProcessedEnvelopeOutcome {
+    CommitMerged { new_epoch: u64 },
+    MessageStored(CircleMessageRecord),
+    OwnMessageSkipped,
+    DuplicateSkipped,
+}
+
+/// Core Multi-Circle Hybrid Post-Quantum MLS Engine.
+pub struct CircleEngine {
+    provider: HearthMlsProvider,
+    onion_address: String,
+    ed25519_signing_key: SigningKey,
+    peer_id: String,
+    mls_signer: SignatureKeyPair,
+    credential_with_key: CredentialWithKey,
+}
+
+impl CircleEngine {
+    pub fn new(
+        onion_address: String,
+        ed25519_signing_key: SigningKey,
+        mls_store_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let onion_address = onion_address.trim().to_ascii_lowercase();
+        let ed25519_pk_bytes = ed25519_signing_key.verifying_key().to_bytes();
+        let peer_id = derive_peer_id(&ed25519_pk_bytes);
+
+        let provider = HearthMlsProvider::open(mls_store_path)?;
+
+        // Load or create our persistent ML-DSA-44 MLS signature keypair
+        let scheme = CIRCLE_CIPHERSUITE.signature_algorithm();
+        let mls_signer = Self::load_or_create_mls_signer(&provider, scheme)?;
+
+        let cred_identity = PeerCredentialIdentity {
+            peer_id: peer_id.clone(),
+            onion_address: onion_address.clone(),
+            ed25519_pk: hex::encode(ed25519_pk_bytes),
+        };
+        let cred_bytes = serde_json::to_vec(&cred_identity).map_err(|e| e.to_string())?;
+        let credential = BasicCredential::new(cred_bytes);
+        let credential_with_key = CredentialWithKey {
+            credential: credential.into(),
+            signature_key: mls_signer.public().into(),
+        };
+
+        Ok(Self {
+            provider,
+            onion_address,
+            ed25519_signing_key,
+            peer_id,
+            mls_signer,
+            credential_with_key,
+        })
+    }
+
+    fn load_or_create_mls_signer(
+        provider: &HearthMlsProvider,
+        scheme: SignatureScheme,
+    ) -> Result<SignatureKeyPair, String> {
+        let stored_pk: Option<Vec<u8>> = provider
+            .storage()
+            .values
+            .read()
+            .unwrap()
+            .get(MLS_SIGNER_PUB_KEY_ID)
+            .cloned();
+
+        if let Some(pk) = stored_pk {
+            if let Some(kp) = SignatureKeyPair::read(provider.storage(), &pk, scheme) {
+                return Ok(kp);
+            }
+        }
+
+        let kp = SignatureKeyPair::new(scheme)
+            .map_err(|e| format!("failed to generate ML-DSA-44 keypair: {e:?}"))?;
+        kp.store(provider.storage())
+            .map_err(|e| format!("failed to store ML-DSA-44 keypair: {e:?}"))?;
+        provider
+            .storage()
+            .values
+            .write()
+            .unwrap()
+            .insert(MLS_SIGNER_PUB_KEY_ID.to_vec(), kp.public().to_vec());
+        provider.persist()?;
+        Ok(kp)
+    }
+
+    pub fn peer_id(&self) -> &str {
+        &self.peer_id
+    }
+
+    fn circle_capabilities() -> Capabilities {
+        Capabilities::new(None, Some(&[CIRCLE_CIPHERSUITE]), None, None, None)
+    }
+
+    fn group_id_from_hex(circle_id: &str) -> Result<GroupId, String> {
+        let bytes = decode_hex_32(circle_id).ok_or("invalid circle_id hex")?;
+        Ok(GroupId::from_slice(&bytes))
+    }
+
+    fn load_group(&self, circle_id: &str) -> Result<MlsGroup, String> {
+        let gid = Self::group_id_from_hex(circle_id)?;
+        MlsGroup::load(self.provider.storage(), &gid)
+            .map_err(|e| format!("storage error loading MLS group: {e:?}"))?
+            .ok_or_else(|| format!("circle MLS group not found: {circle_id}"))
+    }
+
+    fn extract_member_identity(credential: &Credential) -> Result<PeerCredentialIdentity, String> {
+        let basic = BasicCredential::try_from(credential.clone())
+            .map_err(|_| "unsupported non-basic MLS credential")?;
+        let ident: PeerCredentialIdentity = serde_json::from_slice(basic.identity())
+            .map_err(|_| "malformed peer identity in MLS credential")?;
+        ident.validate()?;
+        Ok(ident)
+    }
+
+    /// Create a brand-new Circle using Hybrid Post-Quantum MLS (`ML-KEM-768 + X25519` + `ML-DSA-44`)
+    /// with default `member_vouch` admission policy.
+    pub async fn create_circle(
+        &mut self,
+        pool: &SqlitePool,
+        name: &str,
+        creator_display_name: &str,
+    ) -> Result<CircleSummary, String> {
+        let name = name.trim();
+        let display_name = creator_display_name.trim();
+        if name.is_empty() {
+            return Err("circle name cannot be empty".into());
+        }
+        if display_name.is_empty() {
+            return Err("display name cannot be empty".into());
+        }
+
+        let mut circle_id_bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut circle_id_bytes);
+        let circle_id = hex::encode(circle_id_bytes);
+        let group_id = GroupId::from_slice(&circle_id_bytes);
+
+        let create_config = MlsGroupCreateConfig::builder()
+            .ciphersuite(CIRCLE_CIPHERSUITE)
+            .capabilities(Self::circle_capabilities())
+            .use_ratchet_tree_extension(true)
+            .build();
+
+        let group = MlsGroup::new_with_group_id(
+            &self.provider,
+            &self.mls_signer,
+            &create_config,
+            group_id,
+            self.credential_with_key.clone(),
+        )
+        .map_err(|e| format!("failed to create MLS group: {e:?}"))?;
+
+        let epoch = group.epoch().as_u64() as i64;
+        self.provider.persist()?;
+
+        let cs_name = format!("{:?}", CIRCLE_CIPHERSUITE);
+        sqlx::query(
+            "INSERT INTO circles (circle_id, name, trust_policy, ciphersuite, current_epoch) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&circle_id)
+        .bind(name)
+        .bind(DEFAULT_TRUST_POLICY)
+        .bind(&cs_name)
+        .bind(epoch)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db insert circle failed: {e}"))?;
+
+        sqlx::query(
+            "INSERT INTO circle_members (circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status) VALUES (?, ?, ?, ?, ?, 'steward', ?, ?, 'active')",
+        )
+        .bind(&circle_id)
+        .bind(&self.peer_id)
+        .bind(&self.onion_address)
+        .bind(display_name)
+        .bind(hex::encode(self.ed25519_signing_key.verifying_key().to_bytes()))
+        .bind(&self.peer_id)
+        .bind(epoch)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db insert creator member failed: {e}"))?;
+
+        Ok(CircleSummary {
+            circle_id,
+            name: name.to_string(),
+            trust_policy: DEFAULT_TRUST_POLICY.to_string(),
+            ciphersuite: cs_name,
+            current_epoch: epoch,
+        })
+    }
+
+    /// Issue a single-use, time-bounded, signed `MemberVouch` invite for a Circle.
+    pub async fn create_invite(
+        &self,
+        pool: &SqlitePool,
+        circle_id: &str,
+        ttl_secs: i64,
+    ) -> Result<(CircleInvite, String), String> {
+        let circle: CircleSummary =
+            sqlx::query_as("SELECT circle_id, name, trust_policy, ciphersuite, current_epoch FROM circles WHERE circle_id = ?")
+                .bind(circle_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| format!("db error: {e}"))?
+                .ok_or("circle not found")?;
+
+        let me: CircleMemberInfo = sqlx::query_as(
+            "SELECT * FROM circle_members WHERE circle_id = ? AND peer_id = ? AND status = 'active'",
+        )
+        .bind(circle_id)
+        .bind(&self.peer_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("db error: {e}"))?
+        .ok_or("you are not an active member of this circle")?;
+
+        if circle.trust_policy == "steward_only" && me.role != "steward" {
+            return Err("only stewards may issue invites for this circle".into());
+        }
+
+        let mut secret_bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut secret_bytes);
+        let invite_secret = hex::encode(secret_bytes);
+        let invite_id = derive_invite_id(&invite_secret);
+        let now = chrono::Utc::now().timestamp();
+        let expires_at = now + ttl_secs.max(60);
+
+        sqlx::query(
+            "INSERT INTO circle_invites (invite_id, circle_id, vouched_by, expires_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&invite_id)
+        .bind(circle_id)
+        .bind(&self.peer_id)
+        .bind(expires_at)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db insert invite failed: {e}"))?;
+
+        let invite = CircleInvite {
+            circle_id: circle.circle_id,
+            circle_name: circle.name,
+            trust_policy: circle.trust_policy,
+            inviter_peer_id: self.peer_id.clone(),
+            inviter_onion: self.onion_address.clone(),
+            inviter_signing_pk: hex::encode(self.ed25519_signing_key.verifying_key().to_bytes()),
+            invite_secret,
+            expires_at,
+            signature: String::new(),
+        }
+        .sign(&self.ed25519_signing_key);
+
+        let uri = invite.encode_uri()?;
+        Ok((invite, uri))
+    }
+
+    /// Invitee side: validate an out-of-band `MemberVouch` invite, generate a fresh
+    /// hybrid PQ MLS KeyPackage, and build a signed `CircleJoinRequest`.
+    pub fn build_join_request(
+        &mut self,
+        invite: &CircleInvite,
+        display_name: &str,
+    ) -> Result<CircleJoinRequest, String> {
+        let now = chrono::Utc::now().timestamp();
+        invite.verify(now)?;
+
+        let display_name = display_name.trim();
+        if display_name.is_empty() {
+            return Err("display name cannot be empty".into());
+        }
+
+        let key_package_bundle = KeyPackage::builder()
+            .leaf_node_capabilities(Self::circle_capabilities())
+            .build(
+                CIRCLE_CIPHERSUITE,
+                &self.provider,
+                &self.mls_signer,
+                self.credential_with_key.clone(),
+            )
+            .map_err(|e| format!("failed to build MLS KeyPackage: {e:?}"))?;
+
+        self.provider.persist()?;
+
+        let kp_bytes = key_package_bundle
+            .key_package()
+            .tls_serialize_detached()
+            .map_err(|e| format!("failed to serialize KeyPackage: {e:?}"))?;
+
+        let req = CircleJoinRequest {
+            circle_id: invite.circle_id.clone(),
+            invite_secret: invite.invite_secret.clone(),
+            invitee_peer_id: self.peer_id.clone(),
+            invitee_onion: self.onion_address.clone(),
+            invitee_display_name: display_name.to_string(),
+            invitee_signing_pk: hex::encode(self.ed25519_signing_key.verifying_key().to_bytes()),
+            mls_key_package_b64: BASE64_STANDARD.encode(kp_bytes),
+            signature: String::new(),
+        }
+        .sign(&self.ed25519_signing_key);
+
+        Ok(req)
+    }
+
+    /// Inviter side: verify a `CircleJoinRequest` against a single-use unredeemed
+    /// `MemberVouch` invite, execute MLS `add_members` (advancing the epoch so the
+    /// newcomer ONLY sees messages from this join epoch forward), and return a signed
+    /// `CircleJoinResponse` containing the MLS `Welcome` + Commit envelope.
+    pub async fn accept_join_request(
+        &mut self,
+        pool: &SqlitePool,
+        req: &CircleJoinRequest,
+    ) -> Result<CircleJoinResponse, String> {
+        req.verify()?;
+
+        let invite_id = derive_invite_id(&req.invite_secret);
+        let now = chrono::Utc::now().timestamp();
+
+        let invite_row: Option<(String, String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT circle_id, vouched_by, expires_at, redeemed_by FROM circle_invites WHERE invite_id = ?",
+        )
+        .bind(&invite_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("db error: {e}"))?;
+
+        let (inv_circle_id, vouched_by, expires_at, redeemed_by) =
+            invite_row.ok_or("unknown invite secret")?;
+
+        if inv_circle_id != req.circle_id {
+            return Err("invite does not match target circle".into());
+        }
+        if redeemed_by.is_some() {
+            return Err("invite has already been redeemed".into());
+        }
+        if now > expires_at {
+            return Err("invite has expired".into());
+        }
+
+        // Parse & validate the invitee's MLS KeyPackage
+        let kp_bytes = BASE64_STANDARD
+            .decode(&req.mls_key_package_b64)
+            .map_err(|_| "invalid base64 in KeyPackage")?;
+        let kp_in = KeyPackageIn::tls_deserialize_exact(&kp_bytes)
+            .map_err(|e| format!("invalid TLS KeyPackage: {e:?}"))?;
+        let key_package = kp_in
+            .validate(self.provider.crypto(), ProtocolVersion::Mls10)
+            .map_err(|e| format!("KeyPackage validation failed: {e:?}"))?;
+
+        if key_package.ciphersuite() != CIRCLE_CIPHERSUITE {
+            return Err("KeyPackage ciphersuite mismatch".into());
+        }
+
+        // Ensure the MLS LeafNode credential matches the signed CircleJoinRequest identity
+        let kp_ident = Self::extract_member_identity(key_package.leaf_node().credential())?;
+        if kp_ident.peer_id != req.invitee_peer_id
+            || kp_ident.onion_address != req.invitee_onion
+            || kp_ident.ed25519_pk != req.invitee_signing_pk
+        {
+            return Err("KeyPackage credential does not match signed join request".into());
+        }
+
+        let mut group = self.load_group(&req.circle_id)?;
+        let parents = self.current_tips(pool, &req.circle_id).await;
+
+        let (commit_msg, welcome_msg, _group_info) = group
+            .add_members(&self.provider, &self.mls_signer, &[key_package])
+            .map_err(|e| format!("MLS add_members failed: {e:?}"))?;
+
+        group
+            .merge_pending_commit(&self.provider)
+            .map_err(|e| format!("MLS merge_pending_commit failed: {e:?}"))?;
+
+        let new_epoch = group.epoch().as_u64();
+        self.provider.persist()?;
+
+        // Mark single-use invite redeemed
+        sqlx::query("UPDATE circle_invites SET redeemed_by = ? WHERE invite_id = ?")
+            .bind(&req.invitee_peer_id)
+            .bind(&invite_id)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("db mark invite redeemed failed: {e}"))?;
+
+        // Update circle epoch & record vouched member
+        sqlx::query("UPDATE circles SET current_epoch = ? WHERE circle_id = ?")
+            .bind(new_epoch as i64)
+            .bind(&req.circle_id)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("db update epoch failed: {e}"))?;
+
+        sqlx::query(
+            "INSERT OR REPLACE INTO circle_members (circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status) VALUES (?, ?, ?, ?, ?, 'member', ?, ?, 'active')",
+        )
+        .bind(&req.circle_id)
+        .bind(&req.invitee_peer_id)
+        .bind(&req.invitee_onion)
+        .bind(req.invitee_display_name.trim())
+        .bind(&req.invitee_signing_pk)
+        .bind(&vouched_by)
+        .bind(new_epoch as i64)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db insert member failed: {e}"))?;
+
+        // Persist Commit envelope for existing Circle members to advance to new_epoch
+        let commit_bytes = commit_msg
+            .tls_serialize_detached()
+            .map_err(|e| format!("failed to serialize MLS Commit: {e:?}"))?;
+        let commit_env = self
+            .store_envelope(pool, &req.circle_id, new_epoch, "commit", parents, &commit_bytes, 0)
+            .await?;
+
+        let welcome_bytes = welcome_msg
+            .tls_serialize_detached()
+            .map_err(|e| format!("failed to serialize MLS Welcome: {e:?}"))?;
+
+        let circle: CircleSummary = sqlx::query_as(
+            "SELECT circle_id, name, trust_policy, ciphersuite, current_epoch FROM circles WHERE circle_id = ?",
+        )
+        .bind(&req.circle_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| format!("db error: {e}"))?;
+
+        let members = Self::list_members(pool, &req.circle_id).await?;
+
+        let resp = CircleJoinResponse {
+            circle_id: circle.circle_id,
+            circle_name: circle.name,
+            trust_policy: circle.trust_policy,
+            vouched_by_peer_id: vouched_by,
+            inviter_onion: self.onion_address.clone(),
+            inviter_signing_pk: hex::encode(self.ed25519_signing_key.verifying_key().to_bytes()),
+            mls_welcome_b64: BASE64_STANDARD.encode(welcome_bytes),
+            commit_envelope: commit_env,
+            joined_epoch: new_epoch,
+            members,
+            signature: String::new(),
+        }
+        .sign(&self.ed25519_signing_key);
+
+        Ok(resp)
+    }
+
+    /// Invitee side: verify the inviter's signed `CircleJoinResponse`, join the hybrid PQ
+    /// MLS group via `StagedWelcome` (at `joined_epoch`, with zero access to prior epochs),
+    /// and save the Circle + `vouched_by` member directory locally.
+    pub async fn complete_join(
+        &mut self,
+        pool: &SqlitePool,
+        invite: &CircleInvite,
+        resp: &CircleJoinResponse,
+    ) -> Result<CircleSummary, String> {
+        resp.verify(&invite.inviter_signing_pk)?;
+        if resp.circle_id != invite.circle_id {
+            return Err("join response circle_id does not match invite".into());
+        }
+
+        let welcome_bytes = BASE64_STANDARD
+            .decode(&resp.mls_welcome_b64)
+            .map_err(|_| "invalid base64 in MLS Welcome")?;
+        let mls_msg_in = MlsMessageIn::tls_deserialize_exact(&welcome_bytes)
+            .map_err(|e| format!("invalid TLS MLS Welcome: {e:?}"))?;
+        let welcome = match mls_msg_in.extract() {
+            MlsMessageBodyIn::Welcome(w) => w,
+            _ => return Err("expected MLS Welcome message".into()),
+        };
+
+        let join_config = MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .build();
+
+        let staged = StagedWelcome::new_from_welcome(&self.provider, &join_config, welcome, None)
+            .map_err(|e| format!("MLS Welcome staging failed: {e:?}"))?;
+
+        let group = staged
+            .into_group(&self.provider)
+            .map_err(|e| format!("MLS Welcome into_group failed: {e:?}"))?;
+
+        let actual_epoch = group.epoch().as_u64() as i64;
+        self.provider.persist()?;
+
+        let cs_name = format!("{:?}", CIRCLE_CIPHERSUITE);
+        sqlx::query(
+            "INSERT OR REPLACE INTO circles (circle_id, name, trust_policy, ciphersuite, current_epoch) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&resp.circle_id)
+        .bind(&resp.circle_name)
+        .bind(&resp.trust_policy)
+        .bind(&cs_name)
+        .bind(actual_epoch)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db insert joined circle failed: {e}"))?;
+
+        for m in &resp.members {
+            sqlx::query(
+                "INSERT OR REPLACE INTO circle_members (circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&m.circle_id)
+            .bind(&m.peer_id)
+            .bind(&m.onion_address)
+            .bind(&m.display_name)
+            .bind(&m.signing_public_key)
+            .bind(&m.role)
+            .bind(&m.vouched_by)
+            .bind(m.joined_epoch)
+            .bind(&m.status)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("db insert joined member failed: {e}"))?;
+        }
+
+        Ok(CircleSummary {
+            circle_id: resp.circle_id.clone(),
+            name: resp.circle_name.clone(),
+            trust_policy: resp.trust_policy.clone(),
+            ciphersuite: cs_name,
+            current_epoch: actual_epoch,
+        })
+    }
+
+    /// Encrypt a padded message inside the Circle's current hybrid PQ MLS epoch,
+    /// link it to the current causal DAG tips, and store it locally.
+    pub async fn send_message(
+        &mut self,
+        pool: &SqlitePool,
+        circle_id: &str,
+        author_name: &str,
+        content: &str,
+        shareable: bool,
+    ) -> Result<(CircleEnvelopeWire, CircleMessageRecord), String> {
+        let content = content.trim();
+        if content.is_empty() {
+            return Err("message content cannot be empty".into());
+        }
+
+        let mut group = self.load_group(circle_id)?;
+        let epoch = group.epoch().as_u64();
+        let parents = self.current_tips(pool, circle_id).await;
+        let client_timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+        let inner = CircleInnerMessage {
+            author_peer_id: self.peer_id.clone(),
+            author_name: author_name.trim().to_string(),
+            content: content.to_string(),
+            client_timestamp: client_timestamp.clone(),
+            shareable,
+        };
+        let inner_json = serde_json::to_vec(&inner).map_err(|e| e.to_string())?;
+        let (padded, bucket) = pad_to_bucket(&inner_json)?;
+
+        let mls_out = group
+            .create_message(&self.provider, &self.mls_signer, &padded)
+            .map_err(|e| format!("MLS create_message failed: {e:?}"))?;
+
+        self.provider.persist()?;
+
+        let mls_bytes = mls_out
+            .tls_serialize_detached()
+            .map_err(|e| format!("MLS message serialization failed: {e:?}"))?;
+
+        let env = self
+            .store_envelope(pool, circle_id, epoch, "app_message", parents, &mls_bytes, bucket)
+            .await?;
+
+        let record = CircleMessageRecord {
+            envelope_id: env.envelope_id.clone(),
+            circle_id: circle_id.to_string(),
+            author_peer_id: self.peer_id.clone(),
+            author_name: inner.author_name,
+            content: inner.content,
+            client_timestamp,
+            epoch: epoch as i64,
+            shareable,
+        };
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO circle_messages (envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&record.envelope_id)
+        .bind(&record.circle_id)
+        .bind(&record.author_peer_id)
+        .bind(&record.author_name)
+        .bind(&record.content)
+        .bind(&record.client_timestamp)
+        .bind(record.epoch)
+        .bind(record.shareable)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db insert circle message failed: {e}"))?;
+
+        Ok((env, record))
+    }
+
+    /// Evict a member from a Circle via MLS `remove_members`, advancing the epoch
+    /// with fresh hybrid PQ secrets so the evicted member cannot read future messages.
+    pub async fn remove_member(
+        &mut self,
+        pool: &SqlitePool,
+        circle_id: &str,
+        target_peer_id: &str,
+    ) -> Result<CircleEnvelopeWire, String> {
+        if target_peer_id == self.peer_id {
+            return Err("cannot evict yourself with remove_member".into());
+        }
+
+        let mut group = self.load_group(circle_id)?;
+        let target_leaf = group
+            .members()
+            .find_map(|member| {
+                let ident = Self::extract_member_identity(&member.credential).ok()?;
+                (ident.peer_id == target_peer_id).then_some(member.index)
+            })
+            .ok_or("target member not found in MLS ratchet tree")?;
+
+        let parents = self.current_tips(pool, circle_id).await;
+        let (commit_msg, _welcome, _group_info) = group
+            .remove_members(&self.provider, &self.mls_signer, &[target_leaf])
+            .map_err(|e| format!("MLS remove_members failed: {e:?}"))?;
+
+        group
+            .merge_pending_commit(&self.provider)
+            .map_err(|e| format!("MLS merge_pending_commit failed: {e:?}"))?;
+
+        let new_epoch = group.epoch().as_u64();
+        self.provider.persist()?;
+
+        sqlx::query("UPDATE circles SET current_epoch = ? WHERE circle_id = ?")
+            .bind(new_epoch as i64)
+            .bind(circle_id)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("db update epoch failed: {e}"))?;
+
+        sqlx::query(
+            "UPDATE circle_members SET status = 'evicted' WHERE circle_id = ? AND peer_id = ?",
+        )
+        .bind(circle_id)
+        .bind(target_peer_id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db mark member evicted failed: {e}"))?;
+
+        let commit_bytes = commit_msg
+            .tls_serialize_detached()
+            .map_err(|e| format!("serialize remove commit failed: {e:?}"))?;
+
+        self.store_envelope(pool, circle_id, new_epoch, "commit", parents, &commit_bytes, 0)
+            .await
+    }
+
+    /// Verify and process an incoming Circle envelope (MLS Commit or ApplicationMessage).
+    /// Messages from prior epochs (before join), wrong Circles, tampered ciphertexts, or
+    /// spoofed sender credentials are cryptographically rejected.
+    pub async fn process_envelope(
+        &mut self,
+        pool: &SqlitePool,
+        env: &CircleEnvelopeWire,
+    ) -> Result<ProcessedEnvelopeOutcome, String> {
+        // Deduplicate by envelope_id first
+        let exists: Option<(String,)> =
+            sqlx::query_as("SELECT envelope_id FROM circle_envelopes WHERE envelope_id = ?")
+                .bind(&env.envelope_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| format!("db error: {e}"))?;
+        if exists.is_some() {
+            return Ok(ProcessedEnvelopeOutcome::DuplicateSkipped);
+        }
+
+        let mls_bytes = BASE64_STANDARD
+            .decode(&env.mls_ciphertext_b64)
+            .map_err(|_| "invalid base64 in envelope ciphertext")?;
+
+        let expected_id = compute_envelope_id(
+            &env.circle_id,
+            env.epoch,
+            &env.kind,
+            &env.parents,
+            &mls_bytes,
+        );
+        if env.envelope_id != expected_id {
+            return Err("envelope_id hash mismatch".into());
+        }
+
+        let mut group = self.load_group(&env.circle_id)?;
+        let mls_in = MlsMessageIn::tls_deserialize_exact(&mls_bytes)
+            .map_err(|e| format!("invalid TLS MLS message: {e:?}"))?;
+        let protocol_msg: ProtocolMessage = mls_in
+            .try_into_protocol_message()
+            .map_err(|_| "expected MLS ProtocolMessage (Commit/AppMessage)")?;
+
+        let processed = group
+            .process_message(&self.provider, protocol_msg)
+            .map_err(|e| format!("MLS process_message rejected envelope: {e:?}"))?;
+
+        let msg_epoch = processed.epoch().as_u64();
+        let sender_ident = Self::extract_member_identity(processed.credential())?;
+
+        match processed.into_content() {
+            ProcessedMessageContent::StagedCommitMessage(staged_commit) => {
+                group
+                    .merge_staged_commit(&self.provider, *staged_commit)
+                    .map_err(|e| format!("MLS merge_staged_commit failed: {e:?}"))?;
+                let new_epoch = group.epoch().as_u64();
+                self.provider.persist()?;
+
+                sqlx::query("UPDATE circles SET current_epoch = ? WHERE circle_id = ?")
+                    .bind(new_epoch as i64)
+                    .bind(&env.circle_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| format!("db update epoch failed: {e}"))?;
+
+                self.store_envelope(
+                    pool,
+                    &env.circle_id,
+                    new_epoch,
+                    "commit",
+                    env.parents.clone(),
+                    &mls_bytes,
+                    env.padded_bucket,
+                )
+                .await?;
+
+                Ok(ProcessedEnvelopeOutcome::CommitMerged { new_epoch })
+            }
+            ProcessedMessageContent::ApplicationMessage(app_msg) => {
+                self.provider.persist()?;
+                let raw = app_msg.into_bytes();
+                let unpadded = unpad_from_bucket(&raw)?;
+                let inner: CircleInnerMessage = serde_json::from_slice(unpadded)
+                    .map_err(|_| "invalid inner CircleMessage JSON")?;
+
+                // Cryptographically bind inner author_peer_id to the authenticated MLS leaf sender
+                if inner.author_peer_id != sender_ident.peer_id {
+                    return Err("inner author_peer_id does not match authenticated MLS sender".into());
+                }
+
+                self.store_envelope(
+                    pool,
+                    &env.circle_id,
+                    msg_epoch,
+                    "app_message",
+                    env.parents.clone(),
+                    &mls_bytes,
+                    env.padded_bucket,
+                )
+                .await?;
+
+                let record = CircleMessageRecord {
+                    envelope_id: env.envelope_id.clone(),
+                    circle_id: env.circle_id.clone(),
+                    author_peer_id: inner.author_peer_id,
+                    author_name: inner.author_name,
+                    content: inner.content,
+                    client_timestamp: inner.client_timestamp,
+                    epoch: msg_epoch as i64,
+                    shareable: inner.shareable,
+                };
+
+                sqlx::query(
+                    "INSERT OR IGNORE INTO circle_messages (envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&record.envelope_id)
+                .bind(&record.circle_id)
+                .bind(&record.author_peer_id)
+                .bind(&record.author_name)
+                .bind(&record.content)
+                .bind(&record.client_timestamp)
+                .bind(record.epoch)
+                .bind(record.shareable)
+                .execute(pool)
+                .await
+                .map_err(|e| format!("db insert circle message failed: {e}"))?;
+
+                Ok(ProcessedEnvelopeOutcome::MessageStored(record))
+            }
+            ProcessedMessageContent::OwnPrivateMessage
+            | ProcessedMessageContent::OwnPendingCommit => {
+                Ok(ProcessedEnvelopeOutcome::OwnMessageSkipped)
+            }
+            ProcessedMessageContent::ProposalMessage(_)
+            | ProcessedMessageContent::ExternalJoinProposalMessage(_) => {
+                Err("standalone proposals not yet supported in v1".into())
+            }
+        }
+    }
+
+    async fn current_tips(&self, pool: &SqlitePool, circle_id: &str) -> Vec<String> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT envelope_id FROM circle_envelopes WHERE circle_id = ? ORDER BY rowid DESC LIMIT 4",
+        )
+        .bind(circle_id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        rows.into_iter().map(|(id,)| id).collect()
+    }
+
+    async fn store_envelope(
+        &self,
+        pool: &SqlitePool,
+        circle_id: &str,
+        epoch: u64,
+        kind: &str,
+        parents: Vec<String>,
+        mls_bytes: &[u8],
+        padded_bucket: usize,
+    ) -> Result<CircleEnvelopeWire, String> {
+        let envelope_id = compute_envelope_id(circle_id, epoch, kind, &parents, mls_bytes);
+        let parents_json = serde_json::to_string(&parents).unwrap_or_else(|_| "[]".to_string());
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO circle_envelopes (envelope_id, circle_id, epoch, kind, parents_json, mls_ciphertext, padded_bucket) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&envelope_id)
+        .bind(circle_id)
+        .bind(epoch as i64)
+        .bind(kind)
+        .bind(&parents_json)
+        .bind(mls_bytes)
+        .bind(padded_bucket as i64)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db insert envelope failed: {e}"))?;
+
+        Ok(CircleEnvelopeWire {
+            envelope_id,
+            circle_id: circle_id.to_string(),
+            epoch,
+            kind: kind.to_string(),
+            parents,
+            mls_ciphertext_b64: BASE64_STANDARD.encode(mls_bytes),
+            padded_bucket,
+        })
+    }
+
+    pub async fn list_circles(pool: &SqlitePool) -> Result<Vec<CircleSummary>, String> {
+        sqlx::query_as(
+            "SELECT circle_id, name, trust_policy, ciphersuite, current_epoch FROM circles ORDER BY created_at ASC",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("db list circles failed: {e}"))
+    }
+
+    pub async fn list_members(
+        pool: &SqlitePool,
+        circle_id: &str,
+    ) -> Result<Vec<CircleMemberInfo>, String> {
+        sqlx::query_as(
+            "SELECT circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status FROM circle_members WHERE circle_id = ? ORDER BY joined_epoch ASC",
+        )
+        .bind(circle_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("db list members failed: {e}"))
+    }
+
+    pub async fn list_messages(
+        pool: &SqlitePool,
+        circle_id: &str,
+    ) -> Result<Vec<CircleMessageRecord>, String> {
+        sqlx::query_as(
+            "SELECT envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable FROM circle_messages WHERE circle_id = ? ORDER BY rowid ASC LIMIT 200",
+        )
+        .bind(circle_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("db list circle messages failed: {e}"))
+    }
+
+    pub async fn list_envelopes(
+        pool: &SqlitePool,
+        circle_id: &str,
+    ) -> Result<Vec<CircleEnvelopeWire>, String> {
+        let rows: Vec<(String, String, i64, String, String, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT envelope_id, circle_id, epoch, kind, parents_json, mls_ciphertext, padded_bucket FROM circle_envelopes WHERE circle_id = ? ORDER BY rowid ASC",
+        )
+        .bind(circle_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("db list envelopes failed: {e}"))?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(envelope_id, circle_id, epoch, kind, parents_json, mls_bytes, padded_bucket)| {
+                    let parents: Vec<String> =
+                        serde_json::from_str(&parents_json).unwrap_or_default();
+                    CircleEnvelopeWire {
+                        envelope_id,
+                        circle_id,
+                        epoch: epoch.max(0) as u64,
+                        kind,
+                        parents,
+                        mls_ciphertext_b64: BASE64_STANDARD.encode(mls_bytes),
+                        padded_bucket: padded_bucket.max(0) as usize,
+                    }
+                },
+            )
+            .collect())
+    }
+}
+
+pub fn default_mls_store_path() -> PathBuf {
+    Path::new("mls_store.json").to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    const ALICE_ONION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad.onion";
+    const BOB_ONION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbd.onion";
+    const CAROL_ONION: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccd.onion";
+
+    async fn mem_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        init_circle_tables(&pool).await.unwrap();
+        pool
+    }
+
+    fn make_engine(onion: &str, seed: u8) -> CircleEngine {
+        CircleEngine::new(onion.to_string(), SigningKey::from_bytes(&[seed; 32]), None).unwrap()
+    }
+
+    #[test]
+    fn padding_buckets_roundtrip_and_hide_exact_length() {
+        let (p1, b1) = pad_to_bucket(b"hi").unwrap();
+        let (p2, b2) = pad_to_bucket(b"a slightly longer message inside 1 KiB").unwrap();
+        assert_eq!(b1, 1024);
+        assert_eq!(b2, 1024);
+        assert_eq!(p1.len(), p2.len());
+        assert_eq!(unpad_from_bucket(&p1).unwrap(), b"hi");
+        assert_eq!(
+            unpad_from_bucket(&p2).unwrap(),
+            b"a slightly longer message inside 1 KiB"
+        );
+    }
+
+    #[tokio::test]
+    async fn member_vouch_join_epoch_forward_secrecy_and_eviction() {
+        let alice_db = mem_pool().await;
+        let bob_db = mem_pool().await;
+        let carol_db = mem_pool().await;
+
+        let mut alice = make_engine(ALICE_ONION, 1);
+        let mut bob = make_engine(BOB_ONION, 2);
+        let mut carol = make_engine(CAROL_ONION, 3);
+
+        // 1. Alice creates a Circle ("Neighborhood") with default MemberVouch policy
+        let circle = alice
+            .create_circle(&alice_db, "Neighborhood", "Alice")
+            .await
+            .unwrap();
+        assert_eq!(circle.trust_policy, "member_vouch");
+        assert_eq!(circle.current_epoch, 0);
+
+        // 2. Alice invites Bob via MemberVouch URI
+        let (invite_bob, uri_bob) = alice.create_invite(&alice_db, &circle.circle_id, 3600).await.unwrap();
+        assert!(uri_bob.starts_with(INVITE_URI_PREFIX));
+        let decoded_bob_invite = CircleInvite::decode_uri(&uri_bob).unwrap();
+        assert_eq!(decoded_bob_invite, invite_bob);
+
+        let bob_req = bob.build_join_request(&decoded_bob_invite, "Bob").unwrap();
+        let bob_resp = alice.accept_join_request(&alice_db, &bob_req).await.unwrap();
+        assert_eq!(bob_resp.vouched_by_peer_id, alice.peer_id());
+        assert_eq!(bob_resp.joined_epoch, 1);
+
+        // Replaying the same single-use invite must fail
+        assert!(alice.accept_join_request(&alice_db, &bob_req).await.is_err());
+
+        let bob_joined = bob
+            .complete_join(&bob_db, &decoded_bob_invite, &bob_resp)
+            .await
+            .unwrap();
+        assert_eq!(bob_joined.current_epoch, 1);
+
+        // 3. Alice sends a message in Epoch 1 (BEFORE Carol joins)
+        let (epoch1_env, _) = alice
+            .send_message(&alice_db, &circle.circle_id, "Alice", "Secret before Carol", false)
+            .await
+            .unwrap();
+        assert_eq!(epoch1_env.padded_bucket, 1024);
+
+        // Bob decrypts Epoch 1 message cleanly
+        let bob_outcome = bob.process_envelope(&bob_db, &epoch1_env).await.unwrap();
+        match bob_outcome {
+            ProcessedEnvelopeOutcome::MessageStored(rec) => {
+                assert_eq!(rec.content, "Secret before Carol");
+                assert_eq!(rec.author_peer_id, alice.peer_id());
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        // 4. MemberVouch: Bob (not just steward Alice!) vouches for Carol and invites her
+        let (invite_carol, _) = bob.create_invite(&bob_db, &circle.circle_id, 3600).await.unwrap();
+        let carol_req = carol.build_join_request(&invite_carol, "Carol").unwrap();
+        let carol_resp = bob.accept_join_request(&bob_db, &carol_req).await.unwrap();
+        assert_eq!(carol_resp.vouched_by_peer_id, bob.peer_id());
+        assert_eq!(carol_resp.joined_epoch, 2);
+
+        // Alice processes Bob's Add Commit to advance to Epoch 2
+        let alice_commit_res = alice
+            .process_envelope(&alice_db, &carol_resp.commit_envelope)
+            .await
+            .unwrap();
+        assert_eq!(
+            alice_commit_res,
+            ProcessedEnvelopeOutcome::CommitMerged { new_epoch: 2 }
+        );
+
+        // Carol completes join at Epoch 2
+        carol
+            .complete_join(&carol_db, &invite_carol, &carol_resp)
+            .await
+            .unwrap();
+
+        // Verify Carol's member table records that Bob vouched for Carol
+        let carol_members = CircleEngine::list_members(&carol_db, &circle.circle_id)
+            .await
+            .unwrap();
+        let carol_row = carol_members
+            .iter()
+            .find(|m| m.peer_id == carol.peer_id())
+            .unwrap();
+        assert_eq!(carol_row.vouched_by, bob.peer_id());
+
+        // 5. JOIN-EPOCH FORWARD SECRECY: Carol CANNOT decrypt Epoch 1 message sent before she joined!
+        assert!(
+            carol.process_envelope(&carol_db, &epoch1_env).await.is_err(),
+            "new member must NOT be able to decrypt pre-join messages"
+        );
+
+        // 6. Carol sends a message in Epoch 2; both Alice and Bob decrypt it
+        let (epoch2_env, _) = carol
+            .send_message(&carol_db, &circle.circle_id, "Carol", "Hello from Epoch 2!", true)
+            .await
+            .unwrap();
+        match alice.process_envelope(&alice_db, &epoch2_env).await.unwrap() {
+            ProcessedEnvelopeOutcome::MessageStored(rec) => {
+                assert_eq!(rec.content, "Hello from Epoch 2!");
+                assert!(rec.shareable);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match bob.process_envelope(&bob_db, &epoch2_env).await.unwrap() {
+            ProcessedEnvelopeOutcome::MessageStored(rec) => {
+                assert_eq!(rec.content, "Hello from Epoch 2!");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // 7. POST-EVICTION SECURITY: Alice removes Carol -> Epoch 3
+        let remove_env = alice
+            .remove_member(&alice_db, &circle.circle_id, carol.peer_id())
+            .await
+            .unwrap();
+        assert_eq!(
+            bob.process_envelope(&bob_db, &remove_env).await.unwrap(),
+            ProcessedEnvelopeOutcome::CommitMerged { new_epoch: 3 }
+        );
+
+        let (epoch3_env, _) = alice
+            .send_message(&alice_db, &circle.circle_id, "Alice", "Post-eviction secret", false)
+            .await
+            .unwrap();
+
+        // Bob decrypts Epoch 3; Carol CANNOT decrypt Epoch 3
+        assert!(matches!(
+            bob.process_envelope(&bob_db, &epoch3_env).await.unwrap(),
+            ProcessedEnvelopeOutcome::MessageStored(r) if r.content == "Post-eviction secret"
+        ));
+        assert!(
+            carol.process_envelope(&carol_db, &epoch3_env).await.is_err(),
+            "evicted member must NOT decrypt post-eviction messages"
+        );
+
+        // Verify persisted DAG envelopes are retrievable for sync
+        let envelopes = CircleEngine::list_envelopes(&alice_db, &circle.circle_id)
+            .await
+            .unwrap();
+        assert!(envelopes.len() >= 4);
+    }
+
+    #[tokio::test]
+    async fn multi_circle_isolation_and_invite_tampering_rejected() {
+        let alice_db = mem_pool().await;
+        let bob_db = mem_pool().await;
+        let mut alice = make_engine(ALICE_ONION, 11);
+        let mut bob = make_engine(BOB_ONION, 12);
+
+        let circle_a = alice.create_circle(&alice_db, "Circle A", "Alice").await.unwrap();
+        let circle_b = alice.create_circle(&alice_db, "Circle B", "Alice").await.unwrap();
+
+        // Bob joins Circle A only
+        let (inv_a, _) = alice.create_invite(&alice_db, &circle_a.circle_id, 3600).await.unwrap();
+        let req_a = bob.build_join_request(&inv_a, "Bob").unwrap();
+        let resp_a = alice.accept_join_request(&alice_db, &req_a).await.unwrap();
+        bob.complete_join(&bob_db, &inv_a, &resp_a).await.unwrap();
+
+        // Tampered invite fails signature check
+        let mut tampered = inv_a.clone();
+        tampered.circle_name = "Evil Circle".into();
+        assert!(tampered.verify(chrono::Utc::now().timestamp()).is_err());
+
+        // Expired invite fails check
+        assert!(inv_a.verify(inv_a.expires_at + 10).is_err());
+
+        // Message in Circle B cannot be processed by Bob (not a member of Circle B)
+        let (env_b, _) = alice
+            .send_message(&alice_db, &circle_b.circle_id, "Alice", "Circle B eyes only", false)
+            .await
+            .unwrap();
+        assert!(bob.process_envelope(&bob_db, &env_b).await.is_err());
+
+        // Even relabeling Circle B's ciphertext with Circle A's ID fails MLS authentication
+        let mut cross_circle_env = env_b.clone();
+        cross_circle_env.circle_id = circle_a.circle_id.clone();
+        let raw_ct = BASE64_STANDARD.decode(&cross_circle_env.mls_ciphertext_b64).unwrap();
+        cross_circle_env.envelope_id = compute_envelope_id(
+            &cross_circle_env.circle_id,
+            cross_circle_env.epoch,
+            &cross_circle_env.kind,
+            &cross_circle_env.parents,
+            &raw_ct,
+        );
+        assert!(bob.process_envelope(&bob_db, &cross_circle_env).await.is_err());
+    }
+}
