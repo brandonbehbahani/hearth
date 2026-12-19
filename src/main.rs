@@ -1,4 +1,6 @@
 mod circles;
+mod tor_auth;
+mod vault;
 
 use axum::{
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -11,16 +13,15 @@ use axum::{
 use askama::Template;
 use serde::Deserialize;
 use sqlx::{sqlite::SqlitePoolOptions, FromRow, SqlitePool};
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, path::Path as FsPath, sync::Arc};
 use tokio::net::TcpListener;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use arti_client::{TorClient, TorClientConfig};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use futures::StreamExt;
-use std::fs;
 use tor_rtcompat::PreferredRuntime;
-use tor_hsservice::config::OnionServiceConfigBuilder;
+use tor_hsservice::RunningOnionService;
 use tor_cell::relaycell::msg::Connected;
 use tower_http::services::ServeDir;
 use crypto_box::{SecretKey as EncSecretKey, PublicKey as EncPublicKey, ChaChaBox as EncBox};
@@ -84,6 +85,7 @@ async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let _ = sqlx::query("ALTER TABLE peer_messages ADD COLUMN file_name TEXT").execute(pool).await;
 
     circles::init_circle_tables(pool).await?;
+    tor_auth::init_tor_auth_table(pool).await?;
 
     Ok(())
 }
@@ -109,36 +111,48 @@ async fn security_headers(req: Request, next: Next) -> Response {
 }
 
 
-// --- Identity Key Management ---
-fn get_or_create_identity() -> SigningKey {
-    let key_path = "identity.key";
-    if std::path::Path::new(key_path).exists() {
+// --- Identity Key Management (Vault-Protected at Rest) ---
+fn get_or_create_identity(vault: &vault::Vault) -> anyhow::Result<SigningKey> {
+    let key_path = FsPath::new("identity.key");
+    if key_path.exists() {
         println!("🔑 Loading identity key...");
-        let bytes = fs::read(key_path).expect("Failed to read identity.key");
-        let bytes: [u8; 32] = bytes.try_into().expect("Invalid key file length");
-        SigningKey::from_bytes(&bytes)
+        let bytes = vault
+            .read_secret_file(key_path)
+            .map_err(|e| anyhow::anyhow!("Failed to load identity.key: {e}"))?;
+        let bytes: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid identity.key length"))?;
+        Ok(SigningKey::from_bytes(&bytes))
     } else {
         println!("🔑 Generating new identity key...");
         let mut rng = OsRng;
         let key = SigningKey::generate(&mut rng);
-        fs::write(key_path, key.to_bytes()).expect("Failed to save identity.key");
-        key
+        vault
+            .write_secret_file(key_path, &key.to_bytes())
+            .map_err(|e| anyhow::anyhow!("Failed to save identity.key: {e}"))?;
+        Ok(key)
     }
 }
 
-fn get_or_create_encryption_key() -> EncSecretKey {
-    let key_path = "encryption.key";
-    if std::path::Path::new(key_path).exists() {
+fn get_or_create_encryption_key(vault: &vault::Vault) -> anyhow::Result<EncSecretKey> {
+    let key_path = FsPath::new("encryption.key");
+    if key_path.exists() {
         println!("🔐 Loading encryption key...");
-        let bytes = fs::read(key_path).expect("Failed to read encryption.key");
-        let bytes: [u8; 32] = bytes.try_into().expect("Invalid key file length");
-        EncSecretKey::from(bytes)
+        let bytes = vault
+            .read_secret_file(key_path)
+            .map_err(|e| anyhow::anyhow!("Failed to load encryption.key: {e}"))?;
+        let bytes: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid encryption.key length"))?;
+        Ok(EncSecretKey::from(bytes))
     } else {
         println!("🔐 Generating new encryption key...");
         let mut rng = OsRng;
         let key = EncSecretKey::generate(&mut rng);
-        fs::write(key_path, key.to_bytes()).expect("Failed to save encryption.key");
-        key
+        vault
+            .write_secret_file(key_path, &key.to_bytes())
+            .map_err(|e| anyhow::anyhow!("Failed to save encryption.key: {e}"))?;
+        Ok(key)
     }
 }
 
@@ -170,8 +184,15 @@ async fn main() -> anyhow::Result<()> {
     println!("---------------------------------------");
     println!("✅ Database mounted: ./chat.db");
 
-    let signing_key = get_or_create_identity();
-    let encryption_key = get_or_create_encryption_key();
+    let vault = Arc::new(vault::Vault::from_env());
+    if vault.is_encrypted() {
+        println!("🔒 Vault At-Rest Encryption: ACTIVE (Argon2id + ChaCha20-Poly1305)");
+    } else {
+        println!("⚠️  Vault At-Rest Encryption: UNLOCKED (set HEARTH_PASSPHRASE to seal keys on disk)");
+    }
+
+    let signing_key = get_or_create_identity(&vault)?;
+    let encryption_key = get_or_create_encryption_key(&vault)?;
 
     // --- Tor Integration ---
     println!("🧅 Bootstrapping Tor (this may take a while)...");
@@ -179,11 +200,18 @@ async fn main() -> anyhow::Result<()> {
     let tor_client = TorClient::create_bootstrapped(config).await?;
     println!("✅ Tor bootstrapped successfully!");
 
-    // --- Launch Onion Service ---
-    let onion_config = OnionServiceConfigBuilder::default()
-        .nickname("hearth".parse().unwrap())
-        .build()
-        .expect("Failed to build onion service config");
+    // --- Launch Onion Service (with Tor v3 Restricted Discovery / Client Auth) ---
+    let restricted_discovery = tor_auth::restricted_discovery_enabled();
+    if restricted_discovery {
+        tor_auth::ensure_bootstrap_auth_key(&pool)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
+    let authorized_clients = tor_auth::list_authorized_clients(&pool)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let onion_config = tor_auth::build_onion_service_config(restricted_discovery, &authorized_clients)
+        .map_err(|e| anyhow::anyhow!(e))?;
 
     let (onion_service, mut rend_requests) = tor_client.launch_onion_service(onion_config)?;
 
@@ -194,10 +222,14 @@ async fn main() -> anyhow::Result<()> {
 
     println!("---------------------------------------");
     println!("🧅 Onion Service: {}", onion_address);
+    println!(
+        "🛡️  Tor v3 Restricted Discovery: {}",
+        if restricted_discovery { "ENABLED (dark mode)" } else { "OPEN" }
+    );
     println!("---------------------------------------");
 
-    // Bind dedicated internal P2P listener so Tor ONLY reaches /api/sync
-    // and never exposes the local UI (/messages, /send, /connect, /peer/:id).
+    // Bind dedicated internal P2P listener so Tor ONLY reaches /api/*
+    // and never exposes the local UI (/messages, /send, /connect, /circles).
     let p2p_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
     let p2p_addr = p2p_listener.local_addr()?;
 
@@ -227,19 +259,83 @@ async fn main() -> anyhow::Result<()> {
         onion_address.clone(),
         signing_key.clone(),
         Some(circles::default_mls_store_path()),
+        Some(vault.clone()),
     )
     .map_err(|e| anyhow::anyhow!("Failed to initialize Circle MLS engine: {e}"))?;
 
-    println!("🛡️ MLS Ciphersuite: {:?}", circles::CIRCLE_CIPHERSUITE);
+    println!("🛡️  MLS Ciphersuite: {:?}", circles::CIRCLE_CIPHERSUITE);
     println!("🆔 Peer ID: {}", circle_engine.peer_id());
 
     let app_state = Arc::new(AppState {
         pool,
         onion_address: onion_address.clone(),
         tor_client: tor_client.clone(),
+        onion_service,
+        restricted_discovery,
+        vault_encrypted: vault.is_encrypted(),
         signing_key,
         encryption_key,
         circle_engine: Arc::new(tokio::sync::Mutex::new(circle_engine)),
+    });
+
+    // --- Batched Fixed-Interval Circle DAG Sync Worker (Anti-Timing Correlation) ---
+    let circle_sync_state = app_state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            interval.tick().await;
+            let all_circles = circles::CircleEngine::list_circles(&circle_sync_state.pool)
+                .await
+                .unwrap_or_default();
+
+            for circle in all_circles {
+                let members =
+                    circles::CircleEngine::list_members(&circle_sync_state.pool, &circle.circle_id)
+                        .await
+                        .unwrap_or_default();
+                let local_envelopes = circles::CircleEngine::list_envelopes(
+                    &circle_sync_state.pool,
+                    &circle.circle_id,
+                )
+                .await
+                .unwrap_or_default();
+                let known_ids: Vec<String> = local_envelopes
+                    .iter()
+                    .map(|e| e.envelope_id.clone())
+                    .collect();
+
+                let sync_req = {
+                    let engine = circle_sync_state.circle_engine.lock().await;
+                    engine.sign_batch_sync_request(&circle.circle_id, known_ids, local_envelopes)
+                };
+
+                for member in members {
+                    if member.status != "active"
+                        || member.onion_address == circle_sync_state.onion_address
+                    {
+                        continue;
+                    }
+                    let state = circle_sync_state.clone();
+                    let req = sync_req.clone();
+                    let target_onion = member.onion_address;
+                    tokio::spawn(async move {
+                        if let Ok(resp) = tor_post_json::<_, circles::CircleBatchSyncResponse>(
+                            &state.tor_client,
+                            &target_onion,
+                            "/api/v1/circle/sync",
+                            &req,
+                        )
+                        .await
+                        {
+                            let mut engine = state.circle_engine.lock().await;
+                            for env in &resp.envelopes {
+                                let _ = engine.process_envelope(&state.pool, env).await;
+                            }
+                        }
+                    });
+                }
+            }
+        }
     });
 
     // --- Sync Worker ---
@@ -368,6 +464,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/sync", post(sync_messages))
         .route("/api/v1/circle/join", post(p2p_circle_join))
         .route("/api/v1/circle/envelope", post(p2p_circle_envelope))
+        .route("/api/v1/circle/sync", post(p2p_circle_sync))
         .layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES))
         .with_state(app_state);
 
@@ -430,6 +527,9 @@ struct AppState {
     pool: SqlitePool,
     onion_address: String,
     tor_client: TorClient<PreferredRuntime>,
+    onion_service: Arc<RunningOnionService>,
+    restricted_discovery: bool,
+    vault_encrypted: bool,
     signing_key: SigningKey,
     encryption_key: EncSecretKey,
     circle_engine: Arc<tokio::sync::Mutex<circles::CircleEngine>>,
@@ -439,6 +539,10 @@ struct AppState {
 #[template(path = "index.html")]
 struct IndexTemplate {
     onion_address: String,
+    peer_id_short: String,
+    vault_encrypted: bool,
+    restricted_discovery: bool,
+    ciphersuite: String,
     peers: Vec<Peer>,
 }
 
@@ -528,9 +632,17 @@ async fn index(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .fetch_all(&state.pool)
         .await
         .unwrap_or_default();
+    let peer_id_short = {
+        let engine = state.circle_engine.lock().await;
+        engine.peer_id().chars().take(12).collect::<String>()
+    };
 
     IndexTemplate {
         onion_address: state.onion_address.clone(),
+        peer_id_short,
+        vault_encrypted: state.vault_encrypted,
+        restricted_discovery: state.restricted_discovery,
+        ciphersuite: "ML-KEM-768+X25519 · ChaCha20 · ML-DSA-44".to_string(),
         peers,
     }
 }
@@ -1394,12 +1506,40 @@ async fn create_circle_invite_handler(
     Path(circle_id): Path<String>,
     Json(input): Json<CreateInviteInput>,
 ) -> Result<Json<CreateInviteOutput>, (StatusCode, String)> {
-    let engine = state.circle_engine.lock().await;
-    let ttl = input.ttl_secs.unwrap_or(86_400);
-    let (invite, invite_uri) = engine
-        .create_invite(&state.pool, &circle_id, ttl)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let tor_pair = if state.restricted_discovery {
+        Some(tor_auth::generate_client_auth_keypair())
+    } else {
+        None
+    };
+
+    let (invite, invite_uri) = {
+        let engine = state.circle_engine.lock().await;
+        let ttl = input.ttl_secs.unwrap_or(86_400);
+        engine
+            .create_invite(
+                &state.pool,
+                &circle_id,
+                ttl,
+                tor_pair.as_ref().map(|(sk, _)| sk.clone()),
+            )
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+    };
+
+    if let Some((_, pk_str)) = tor_pair {
+        let invite_id = circles::derive_invite_id(&invite.invite_secret);
+        let slug = tor_auth::invite_auth_slug(&invite_id);
+        tor_auth::authorize_client(&state.pool, &slug, "", &circle_id, &pk_str)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let _ = tor_auth::reload_onion_service_auth(
+            &state.pool,
+            &state.onion_service,
+            state.restricted_discovery,
+        )
+        .await;
+    }
+
     Ok(Json(CreateInviteOutput {
         invite_uri,
         expires_at: invite.expires_at,
@@ -1413,6 +1553,15 @@ async fn join_circle_handler(
 ) -> Result<Json<circles::CircleSummary>, (StatusCode, String)> {
     let invite = circles::CircleInvite::decode_uri(&input.invite_uri)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    if let Some(ref tor_sk_hex) = invite.tor_client_auth_sk_hex {
+        tor_auth::install_client_discovery_secret(
+            &state.tor_client,
+            &invite.inviter_onion,
+            tor_sk_hex,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    }
 
     let join_req = {
         let mut engine = state.circle_engine.lock().await;
@@ -1470,6 +1619,7 @@ async fn send_circle_message_handler(
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?
     };
 
+    // Envelopes are also reconciled via the 30s batched Circle sync worker for offline resilience
     fanout_circle_envelope(state, circle_id, env).await;
     Ok(Json(record))
 }
@@ -1486,6 +1636,14 @@ async fn remove_circle_member_handler(
             .await
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?
     };
+
+    let _ = tor_auth::revoke_peer_clients(&state.pool, &input.peer_id).await;
+    let _ = tor_auth::reload_onion_service_auth(
+        &state.pool,
+        &state.onion_service,
+        state.restricted_discovery,
+    )
+    .await;
 
     fanout_circle_envelope(state, circle_id, commit_env).await;
     Ok(StatusCode::OK)
@@ -1509,6 +1667,11 @@ async fn p2p_circle_join(
         }
     };
 
+    // Bind the redeemed invite's Tor client auth key to the new member's peer_id
+    let invite_id = circles::derive_invite_id(&req.invite_secret);
+    let slug = tor_auth::invite_auth_slug(&invite_id);
+    let _ = tor_auth::bind_client_peer(&state.pool, &slug, &req.invitee_peer_id).await;
+
     // Fan out the MLS Add Commit to existing Circle members so they advance epochs
     fanout_circle_envelope(state, resp.circle_id.clone(), resp.commit_envelope.clone()).await;
     Ok(Json(resp))
@@ -1525,6 +1688,23 @@ async fn p2p_circle_envelope(
             println!(
                 "🚨 SECURITY: Rejected /api/v1/circle/envelope for circle {}: {}",
                 env.circle_id, reason
+            );
+            Err(StatusCode::FORBIDDEN)
+        }
+    }
+}
+
+async fn p2p_circle_sync(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<circles::CircleBatchSyncRequest>,
+) -> Result<Json<circles::CircleBatchSyncResponse>, StatusCode> {
+    let mut engine = state.circle_engine.lock().await;
+    match engine.handle_batch_sync(&state.pool, &req).await {
+        Ok(resp) => Ok(Json(resp)),
+        Err(reason) => {
+            println!(
+                "🚨 SECURITY: Rejected /api/v1/circle/sync from {}: {}",
+                req.sender_peer_id, reason
             );
             Err(StatusCode::FORBIDDEN)
         }

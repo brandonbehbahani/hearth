@@ -1,4 +1,13 @@
+let activeCircleId = null;
+let cachedCircles = [];
 let shouldAutoScroll = true;
+
+function setFeedback(text, isError = false) {
+    const el = document.getElementById('circle-feedback');
+    if (!el) return;
+    el.textContent = text;
+    el.className = isError ? 'feedback feedback-error' : 'feedback feedback-ok';
+}
 
 function scrollToBottom() {
     const feed = document.getElementById('message-feed');
@@ -7,47 +16,364 @@ function scrollToBottom() {
     }
 }
 
-document.addEventListener('htmx:beforeSwap', function (evt) {
-    if (evt.detail.target && evt.detail.target.id === 'message-feed') {
-        const feed = document.getElementById('message-feed');
-        if (feed) {
-            const distanceFromBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
-            shouldAutoScroll = distanceFromBottom < 100;
-        }
-    }
-});
+function shortId(id) {
+    if (!id) return '—';
+    return id.length > 10 ? id.slice(0, 10) + '…' : id;
+}
 
-document.addEventListener('htmx:afterSettle', function (evt) {
-    if (evt.detail.target && evt.detail.target.id === 'message-feed') {
-        scrollToBottom();
-        if (shouldAutoScroll) {
-            setTimeout(scrollToBottom, 50);
-            setTimeout(scrollToBottom, 200);
-        }
+function renderCircles() {
+    const list = document.getElementById('circle-list');
+    if (!list) return;
+    list.textContent = '';
+
+    if (cachedCircles.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'muted';
+        empty.textContent = 'No Circles yet.';
+        list.appendChild(empty);
+        return;
     }
-});
+
+    for (const item of cachedCircles) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = item.circle_id === activeCircleId ? 'circle-item active' : 'circle-item';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'circle-item-name';
+        nameEl.textContent = item.name;
+
+        const metaEl = document.createElement('span');
+        metaEl.className = 'circle-item-meta';
+        const activeCount = (item.members || []).filter((m) => m.status === 'active').length;
+        metaEl.textContent = `E${item.current_epoch} · ${activeCount}`;
+
+        btn.appendChild(nameEl);
+        btn.appendChild(metaEl);
+        btn.addEventListener('click', () => selectCircle(item.circle_id));
+        list.appendChild(btn);
+    }
+}
+
+function renderMembersPanel(circle) {
+    const panel = document.getElementById('members-panel');
+    if (!panel) return;
+    panel.textContent = '';
+
+    if (!circle) return;
+
+    const title = document.createElement('div');
+    title.className = 'members-title';
+    title.textContent = `MEMBERS (${circle.members.length}) — POLICY: ${circle.trust_policy.toUpperCase()}`;
+    panel.appendChild(title);
+
+    for (const m of circle.members) {
+        const row = document.createElement('div');
+        row.className = m.status === 'evicted' ? 'member-row evicted' : 'member-row';
+
+        const info = document.createElement('div');
+        info.className = 'member-info';
+        const vouchedText = m.vouched_by === m.peer_id ? 'founder' : `vouched by ${shortId(m.vouched_by)}`;
+        info.textContent = `${m.display_name} [${m.role}] · ${m.status} · joined E${m.joined_epoch} · ${vouchedText}`;
+        row.appendChild(info);
+
+        if (m.status === 'active' && m.role !== 'steward') {
+            const evictBtn = document.createElement('button');
+            evictBtn.type = 'button';
+            evictBtn.className = 'evict-btn';
+            evictBtn.textContent = 'Evict';
+            evictBtn.addEventListener('click', () => evictMember(circle.circle_id, m.peer_id));
+            row.appendChild(evictBtn);
+        }
+
+        panel.appendChild(row);
+    }
+}
+
+function renderMessages(messages) {
+    const feed = document.getElementById('message-feed');
+    if (!feed) return;
+
+    const distanceFromBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
+    shouldAutoScroll = distanceFromBottom < 120;
+
+    feed.textContent = '';
+    if (messages.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'message muted';
+        const sys = document.createElement('span');
+        sys.className = 'user';
+        sys.textContent = 'CIRCLE';
+        const txt = document.createElement('span');
+        txt.className = 'text';
+        txt.textContent = 'No messages in this Circle yet. Messages are encrypted with hybrid PQ MLS.';
+        empty.appendChild(sys);
+        empty.appendChild(txt);
+        feed.appendChild(empty);
+        return;
+    }
+
+    for (const msg of messages) {
+        const row = document.createElement('div');
+        row.className = 'message';
+
+        const user = document.createElement('span');
+        user.className = 'user';
+        user.textContent = msg.author_name;
+        user.title = `Peer ID: ${msg.author_peer_id}`;
+
+        const ts = document.createElement('span');
+        ts.className = 'timestamp';
+        ts.textContent = `[E${msg.epoch}] ${msg.client_timestamp}`;
+
+        const body = document.createElement('div');
+        body.className = 'text';
+        body.textContent = `🔒 ${msg.content}`;
+
+        row.appendChild(user);
+        row.appendChild(ts);
+        row.appendChild(body);
+        feed.appendChild(row);
+    }
+
+    scrollToBottom();
+}
+
+async function refreshCircles() {
+    try {
+        const res = await fetch('/circles');
+        if (!res.ok) return;
+        cachedCircles = await res.json();
+        renderCircles();
+
+        if (!activeCircleId && cachedCircles.length > 0) {
+            selectCircle(cachedCircles[0].circle_id);
+        } else if (activeCircleId) {
+            const current = cachedCircles.find((c) => c.circle_id === activeCircleId);
+            if (current) {
+                updateActiveCircleHeader(current);
+                renderMembersPanel(current);
+            }
+        }
+    } catch (_) {
+        // Ignore transient local polling errors
+    }
+}
+
+function updateActiveCircleHeader(circle) {
+    const nameEl = document.getElementById('active-circle-name');
+    const metaEl = document.getElementById('active-circle-meta');
+    const inviteBtn = document.getElementById('issue-invite-btn');
+    const membersBtn = document.getElementById('toggle-members-btn');
+    const msgInput = document.getElementById('circle-msg-input');
+    const sendBtn = document.getElementById('circle-send-btn');
+
+    if (!circle) return;
+    nameEl.textContent = circle.name;
+    metaEl.textContent = `Epoch ${circle.current_epoch} · ${circle.trust_policy} · ${circle.ciphersuite}`;
+    inviteBtn.disabled = false;
+    membersBtn.disabled = false;
+    msgInput.disabled = false;
+    msgInput.placeholder = `Message #${circle.name} (hybrid PQ encrypted)...`;
+    sendBtn.disabled = false;
+}
+
+async function selectCircle(circleId) {
+    activeCircleId = circleId;
+    renderCircles();
+    const circle = cachedCircles.find((c) => c.circle_id === circleId);
+    updateActiveCircleHeader(circle);
+    renderMembersPanel(circle);
+    await refreshActiveMessages();
+}
+
+async function refreshActiveMessages() {
+    if (!activeCircleId) return;
+    try {
+        const res = await fetch(`/circles/${encodeURIComponent(activeCircleId)}/messages`);
+        if (!res.ok) return;
+        const msgs = await res.json();
+        renderMessages(msgs);
+    } catch (_) {
+        // Ignore transient errors
+    }
+}
+
+async function evictMember(circleId, peerId) {
+    try {
+        const res = await fetch(`/circles/${encodeURIComponent(circleId)}/remove`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ peer_id: peerId }),
+        });
+        if (!res.ok) {
+            setFeedback(await res.text(), true);
+            return;
+        }
+        setFeedback('Member evicted; MLS epoch rotated & Tor client auth revoked.');
+        await refreshCircles();
+    } catch (e) {
+        setFeedback(`Eviction failed: ${e}`, true);
+    }
+}
 
 document.addEventListener('htmx:afterRequest', function (evt) {
     const elt = evt.detail.elt;
-    if (elt && (elt.id === 'connect-form' || elt.id === 'chat-form')) {
+    if (elt && elt.id === 'connect-form') {
         elt.reset();
     }
 });
 
 document.addEventListener('DOMContentLoaded', () => {
+    const createForm = document.getElementById('create-circle-form');
+    const joinForm = document.getElementById('join-circle-form');
+    const chatForm = document.getElementById('circle-chat-form');
+    const issueInviteBtn = document.getElementById('issue-invite-btn');
+    const toggleMembersBtn = document.getElementById('toggle-members-btn');
+    const copyInviteBtn = document.getElementById('copy-invite-btn');
+    const closeInviteBtn = document.getElementById('close-invite-btn');
+    const inviteBox = document.getElementById('invite-box');
+    const inviteOutput = document.getElementById('invite-uri-output');
+    const membersPanel = document.getElementById('members-panel');
+    const authorInput = document.getElementById('circle-author-input');
+
+    const savedName = localStorage.getItem('hearth_display_name');
+    if (savedName && authorInput) {
+        authorInput.value = savedName;
+    }
+
+    if (createForm) {
+        createForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const name = document.getElementById('circle-name-input').value.trim();
+            const displayName = document.getElementById('creator-name-input').value.trim();
+            if (!name || !displayName) return;
+
+            localStorage.setItem('hearth_display_name', displayName);
+            if (authorInput) authorInput.value = displayName;
+
+            const res = await fetch('/circles', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name, display_name: displayName }),
+            });
+            if (!res.ok) {
+                setFeedback(await res.text(), true);
+                return;
+            }
+            const created = await res.json();
+            createForm.reset();
+            setFeedback(`Created Circle "${created.name}".`);
+            await refreshCircles();
+            await selectCircle(created.circle_id);
+        });
+    }
+
+    if (joinForm) {
+        joinForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const inviteUri = document.getElementById('invite-uri-input').value.trim();
+            const displayName = document.getElementById('join-name-input').value.trim();
+            if (!inviteUri || !displayName) return;
+
+            localStorage.setItem('hearth_display_name', displayName);
+            if (authorInput) authorInput.value = displayName;
+            setFeedback('Connecting over Tor to redeem MemberVouch invite...');
+
+            const res = await fetch('/circles/join', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ invite_uri: inviteUri, display_name: displayName }),
+            });
+            if (!res.ok) {
+                setFeedback(await res.text(), true);
+                return;
+            }
+            const joined = await res.json();
+            joinForm.reset();
+            setFeedback(`Joined Circle "${joined.name}" at Epoch ${joined.current_epoch}.`);
+            await refreshCircles();
+            await selectCircle(joined.circle_id);
+        });
+    }
+
+    if (issueInviteBtn) {
+        issueInviteBtn.addEventListener('click', async () => {
+            if (!activeCircleId) return;
+            const res = await fetch(`/circles/${encodeURIComponent(activeCircleId)}/invite`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ttl_secs: 86400 }),
+            });
+            if (!res.ok) {
+                setFeedback(await res.text(), true);
+                return;
+            }
+            const data = await res.json();
+            inviteOutput.value = data.invite_uri;
+            inviteBox.classList.remove('hidden');
+            setFeedback('Issued single-use MemberVouch invite (valid 24h).');
+        });
+    }
+
+    if (copyInviteBtn) {
+        copyInviteBtn.addEventListener('click', async () => {
+            if (inviteOutput && inviteOutput.value) {
+                await navigator.clipboard.writeText(inviteOutput.value);
+                setFeedback('Invite URI copied to clipboard.');
+            }
+        });
+    }
+
+    if (closeInviteBtn) {
+        closeInviteBtn.addEventListener('click', () => inviteBox.classList.add('hidden'));
+    }
+
+    if (toggleMembersBtn) {
+        toggleMembersBtn.addEventListener('click', () => membersPanel.classList.toggle('hidden'));
+    }
+
+    if (chatForm) {
+        chatForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (!activeCircleId) return;
+            const msgInput = document.getElementById('circle-msg-input');
+            const content = msgInput.value.trim();
+            const authorName = (authorInput && authorInput.value.trim()) || 'Member';
+            if (!content) return;
+
+            localStorage.setItem('hearth_display_name', authorName);
+            const res = await fetch(`/circles/${encodeURIComponent(activeCircleId)}/messages`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ author_name: authorName, content, shareable: false }),
+            });
+            if (!res.ok) {
+                setFeedback(await res.text(), true);
+                return;
+            }
+            msgInput.value = '';
+            await refreshActiveMessages();
+        });
+    }
+
+    // Lightbox logic
     const lightbox = document.getElementById('lightbox');
     const lightboxImg = document.getElementById('lightbox-img');
-    if (!lightbox || !lightboxImg) return;
+    if (lightbox && lightboxImg) {
+        document.body.addEventListener('click', (e) => {
+            if (e.target.tagName === 'IMG' && e.target.closest('.message')) {
+                lightboxImg.src = e.target.src;
+                lightbox.style.display = 'flex';
+            }
+        });
+        lightbox.addEventListener('click', () => {
+            lightbox.style.display = 'none';
+            lightboxImg.src = '';
+        });
+    }
 
-    document.body.addEventListener('click', (e) => {
-        if (e.target.tagName === 'IMG' && e.target.closest('.message')) {
-            lightboxImg.src = e.target.src;
-            lightbox.style.display = 'flex';
-        }
-    });
-
-    lightbox.addEventListener('click', () => {
-        lightbox.style.display = 'none';
-        lightboxImg.src = '';
-    });
+    refreshCircles();
+    setInterval(refreshCircles, 5000);
+    setInterval(refreshActiveMessages, 2500);
 });

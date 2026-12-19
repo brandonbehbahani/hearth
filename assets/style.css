@@ -277,3 +277,237 @@ input[type="file"] {
 .message img {
     cursor: zoom-in;
 }
+
+/* Circles, Security Badges, and MemberVouch UI */
+.header-left {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    flex-wrap: wrap;
+}
+
+.security-badges {
+    display: flex;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+
+.badge {
+    font-size: 0.7rem;
+    padding: 0.2rem 0.5rem;
+    border: 1px solid #555;
+    letter-spacing: 0.04em;
+}
+
+.badge-ok {
+    border-color: #2ecc71;
+    color: #2ecc71;
+}
+
+.badge-warn {
+    border-color: #f1c40f;
+    color: #f1c40f;
+}
+
+.muted {
+    color: #888;
+    font-size: 0.8rem;
+}
+
+.circle-item {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: transparent;
+    color: var(--fg);
+    border: 1px solid #333;
+    padding: 0.5rem;
+    margin-bottom: 0.5rem;
+    font-family: inherit;
+    cursor: pointer;
+    text-align: left;
+}
+
+.circle-item:hover,
+.circle-item.active {
+    border-color: var(--fg);
+    background: #141414;
+}
+
+.circle-item-name {
+    font-weight: bold;
+    text-transform: uppercase;
+}
+
+.circle-item-meta {
+    font-size: 0.75rem;
+    color: #9ad;
+}
+
+.circle-bar {
+    border-bottom: 1px solid #333;
+    padding: 0.75rem 1rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+}
+
+.circle-bar-info {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+}
+
+.circle-bar-actions {
+    display: flex;
+    gap: 0.5rem;
+}
+
+.action-btn {
+    background: transparent;
+    color: var(--fg);
+    border: 1px solid var(--fg);
+    padding: 0.35rem 0.75rem;
+    font-family: inherit;
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    cursor: pointer;
+}
+
+.action-btn:hover:not(:disabled) {
+    background: var(--fg);
+    color: var(--bg);
+}
+
+.action-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+}
+
+.invite-box,
+.members-panel {
+    border-bottom: 1px solid #333;
+    padding: 0.75rem 1rem;
+    background: #0a0a0a;
+}
+
+.invite-box-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 0.5rem;
+    font-size: 0.75rem;
+}
+
+.invite-box textarea {
+    width: 100%;
+    background: #000;
+    color: #2ecc71;
+    border: 1px solid #333;
+    font-family: inherit;
+    font-size: 0.75rem;
+    padding: 0.5rem;
+    resize: vertical;
+}
+
+.members-title {
+    font-size: 0.75rem;
+    color: #aaa;
+    margin-bottom: 0.5rem;
+}
+
+.member-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 0.35rem 0;
+    border-top: 1px solid #222;
+    font-size: 0.8rem;
+}
+
+.member-row.evicted {
+    color: #666;
+    text-decoration: line-through;
+}
+
+.evict-btn {
+    background: transparent;
+    color: #ff5555;
+    border: 1px solid #ff5555;
+    padding: 0.2rem 0.5rem;
+    font-family: inherit;
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    cursor: pointer;
+}
+
+.feedback {
+    margin-top: 0.5rem;
+    font-size: 0.75rem;
+    word-break: break-word;
+}
+
+.feedback-ok {
+    color: #2ecc71;
+}
+
+.feedback-error {
+    color: #ff5555;
+}
+
+.legacy-summary {
+    cursor: pointer;
+    font-size: 0.85rem;
+    text-transform: uppercase;
+    color: #888;
+    margin-bottom: 0.5rem;
+}
+
+.hidden {
+    display: none;
+}
+
+#circle-chat-form {
+    display: flex;
+    width: 100%;
+    align-items: stretch;
+}
+
+#circle-author-input {
+    width: 160px;
+    border: none;
+    border-right: 1px solid #333;
+    padding: 1rem;
+    font-size: 0.9rem;
+}
+
+#circle-msg-input {
+    flex-grow: 1;
+    border: none;
+    border-right: 2px solid var(--border);
+    padding: 1rem;
+    font-size: 1rem;
+}
+
+#circle-send-btn {
+    background: var(--fg);
+    color: var(--bg);
+    border: none;
+    padding: 0 2rem;
+    font-family: inherit;
+    font-weight: bold;
+    text-transform: uppercase;
+    cursor: pointer;
+}
+
+#circle-send-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+}
+
+.timestamp {
+    font-size: 0.7rem;
+    color: #777;
+}

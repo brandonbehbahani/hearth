@@ -1,5 +1,6 @@
-use std::fs::{self, File};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::prelude::*;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
 use tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 
+use crate::vault::Vault;
 use crate::{decode_hex_32, decode_hex_64, is_valid_onion_address, parse_verifying_key, push_len_prefixed};
 
 /// Hybrid Post-Quantum MLS Ciphersuite:
@@ -180,28 +182,48 @@ pub async fn init_circle_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Custom OpenMLS Provider wrapping RustCrypto + persistent MemoryStorage.
+#[derive(Serialize, Deserialize, Default)]
+struct SerializableMlsStore {
+    values: HashMap<String, String>,
+}
+
+/// Custom OpenMLS Provider wrapping RustCrypto + Vault-encrypted persistent MemoryStorage.
 pub struct HearthMlsProvider {
     crypto: RustCrypto,
     storage: MemoryStorage,
     persistence_path: Option<PathBuf>,
+    vault: Option<Arc<Vault>>,
 }
 
 impl HearthMlsProvider {
-    pub fn open(persistence_path: Option<PathBuf>) -> Result<Self, String> {
-        let mut storage = MemoryStorage::default();
+    pub fn open(persistence_path: Option<PathBuf>, vault: Option<Arc<Vault>>) -> Result<Self, String> {
+        let storage = MemoryStorage::default();
         if let Some(ref path) = persistence_path {
             if path.exists() {
-                let file = File::open(path).map_err(|e| format!("failed to open MLS store: {e}"))?;
-                storage
-                    .load_from_file(&file)
-                    .map_err(|e| format!("failed to load MLS store: {e}"))?;
+                let raw = match vault {
+                    Some(ref v) => v.read_secret_file(path)?,
+                    None => std::fs::read(path)
+                        .map_err(|e| format!("failed to read MLS store: {e}"))?,
+                };
+                let ser: SerializableMlsStore = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("failed to decode MLS store JSON: {e}"))?;
+                let mut map = storage.values.write().unwrap();
+                for (k, v) in ser.values {
+                    let kb = BASE64_STANDARD
+                        .decode(&k)
+                        .map_err(|_| "corrupt base64 key in MLS store")?;
+                    let vb = BASE64_STANDARD
+                        .decode(&v)
+                        .map_err(|_| "corrupt base64 value in MLS store")?;
+                    map.insert(kb, vb);
+                }
             }
         }
         Ok(Self {
             crypto: RustCrypto::default(),
             storage,
             persistence_path,
+            vault,
         })
     }
 
@@ -209,19 +231,25 @@ impl HearthMlsProvider {
         let Some(ref path) = self.persistence_path else {
             return Ok(());
         };
-        let tmp_path = path.with_extension("json.tmp");
-        {
-            let file = File::create(&tmp_path)
-                .map_err(|e| format!("failed to create temp MLS store: {e}"))?;
-            self.storage
-                .save_to_file(&file)
-                .map_err(|e| format!("failed to write MLS store: {e}"))?;
+        let mut ser = SerializableMlsStore::default();
+        for (k, v) in &*self.storage.values.read().unwrap() {
+            ser.values
+                .insert(BASE64_STANDARD.encode(k), BASE64_STANDARD.encode(v));
         }
-        // Atomic-style replace on Windows/Unix
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        let json = serde_json::to_vec(&ser).map_err(|e| format!("serialize MLS store: {e}"))?;
+        match self.vault {
+            Some(ref v) => v.write_secret_file(path, &json)?,
+            None => {
+                let tmp_path = path.with_extension("json.tmp");
+                std::fs::write(&tmp_path, &json)
+                    .map_err(|e| format!("failed to write temp MLS store: {e}"))?;
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
+                std::fs::rename(&tmp_path, path)
+                    .map_err(|e| format!("failed to commit MLS store: {e}"))?;
+            }
         }
-        fs::rename(&tmp_path, path).map_err(|e| format!("failed to commit MLS store: {e}"))?;
         Ok(())
     }
 }
@@ -279,6 +307,8 @@ pub struct CircleInvite {
     pub inviter_onion: String,
     pub inviter_signing_pk: String,
     pub invite_secret: String,
+    #[serde(default)]
+    pub tor_client_auth_sk_hex: Option<String>,
     pub expires_at: i64,
     pub signature: String,
 }
@@ -294,6 +324,13 @@ impl CircleInvite {
         push_len_prefixed(&mut buf, self.inviter_onion.as_bytes());
         push_len_prefixed(&mut buf, self.inviter_signing_pk.as_bytes());
         push_len_prefixed(&mut buf, self.invite_secret.as_bytes());
+        match self.tor_client_auth_sk_hex.as_deref() {
+            Some(sk) => {
+                buf.push(1);
+                push_len_prefixed(&mut buf, sk.as_bytes());
+            }
+            None => buf.push(0),
+        }
         buf.extend_from_slice(&self.expires_at.to_be_bytes());
         buf
     }
@@ -518,6 +555,53 @@ pub enum ProcessedEnvelopeOutcome {
     DuplicateSkipped,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CircleBatchSyncRequest {
+    pub circle_id: String,
+    pub sender_peer_id: String,
+    pub known_envelope_ids: Vec<String>,
+    pub envelopes: Vec<CircleEnvelopeWire>,
+    pub signature: String,
+}
+
+impl CircleBatchSyncRequest {
+    fn canonical_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"hearth-circle-batch-sync-v1\0");
+        push_len_prefixed(&mut buf, self.circle_id.as_bytes());
+        push_len_prefixed(&mut buf, self.sender_peer_id.as_bytes());
+        buf.extend_from_slice(&(self.known_envelope_ids.len() as u32).to_be_bytes());
+        for id in &self.known_envelope_ids {
+            push_len_prefixed(&mut buf, id.as_bytes());
+        }
+        buf.extend_from_slice(&(self.envelopes.len() as u32).to_be_bytes());
+        for env in &self.envelopes {
+            push_len_prefixed(&mut buf, env.envelope_id.as_bytes());
+        }
+        buf
+    }
+
+    pub fn sign(mut self, signing_key: &SigningKey) -> Self {
+        let sig = signing_key.sign(&self.canonical_bytes()).to_bytes();
+        self.signature = hex::encode(sig);
+        self
+    }
+
+    pub fn verify(&self, expected_signing_pk_hex: &str) -> Result<(), String> {
+        let vk = parse_verifying_key(expected_signing_pk_hex).map_err(|e| e.to_string())?;
+        let sig_bytes = decode_hex_64(&self.signature).ok_or("invalid batch sync signature")?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        vk.verify_strict(&self.canonical_bytes(), &sig)
+            .map_err(|_| "batch sync signature verification failed".to_string())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CircleBatchSyncResponse {
+    pub circle_id: String,
+    pub envelopes: Vec<CircleEnvelopeWire>,
+}
+
 /// Core Multi-Circle Hybrid Post-Quantum MLS Engine.
 pub struct CircleEngine {
     provider: HearthMlsProvider,
@@ -533,12 +617,13 @@ impl CircleEngine {
         onion_address: String,
         ed25519_signing_key: SigningKey,
         mls_store_path: Option<PathBuf>,
+        vault: Option<Arc<Vault>>,
     ) -> Result<Self, String> {
         let onion_address = onion_address.trim().to_ascii_lowercase();
         let ed25519_pk_bytes = ed25519_signing_key.verifying_key().to_bytes();
         let peer_id = derive_peer_id(&ed25519_pk_bytes);
 
-        let provider = HearthMlsProvider::open(mls_store_path)?;
+        let provider = HearthMlsProvider::open(mls_store_path, vault)?;
 
         // Load or create our persistent ML-DSA-44 MLS signature keypair
         let scheme = CIRCLE_CIPHERSUITE.signature_algorithm();
@@ -703,12 +788,14 @@ impl CircleEngine {
         })
     }
 
-    /// Issue a single-use, time-bounded, signed `MemberVouch` invite for a Circle.
+    /// Issue a single-use, time-bounded, signed `MemberVouch` invite for a Circle,
+    /// optionally embedding a Tor v3 Client Auth secret key for restricted discovery.
     pub async fn create_invite(
         &self,
         pool: &SqlitePool,
         circle_id: &str,
         ttl_secs: i64,
+        tor_client_auth_sk_hex: Option<String>,
     ) -> Result<(CircleInvite, String), String> {
         let circle: CircleSummary =
             sqlx::query_as("SELECT circle_id, name, trust_policy, ciphersuite, current_epoch FROM circles WHERE circle_id = ?")
@@ -758,6 +845,7 @@ impl CircleEngine {
             inviter_onion: self.onion_address.clone(),
             inviter_signing_pk: hex::encode(self.ed25519_signing_key.verifying_key().to_bytes()),
             invite_secret,
+            tor_client_auth_sk_hex,
             expires_at,
             signature: String::new(),
         }
@@ -765,6 +853,61 @@ impl CircleEngine {
 
         let uri = invite.encode_uri()?;
         Ok((invite, uri))
+    }
+
+    pub fn sign_batch_sync_request(
+        &self,
+        circle_id: &str,
+        known_envelope_ids: Vec<String>,
+        envelopes: Vec<CircleEnvelopeWire>,
+    ) -> CircleBatchSyncRequest {
+        CircleBatchSyncRequest {
+            circle_id: circle_id.to_string(),
+            sender_peer_id: self.peer_id.clone(),
+            known_envelope_ids,
+            envelopes,
+            signature: String::new(),
+        }
+        .sign(&self.ed25519_signing_key)
+    }
+
+    /// Authenticate a Circle batch sync request against active Circle members,
+    /// apply incoming envelopes, and return envelopes missing from the caller.
+    pub async fn handle_batch_sync(
+        &mut self,
+        pool: &SqlitePool,
+        req: &CircleBatchSyncRequest,
+    ) -> Result<CircleBatchSyncResponse, String> {
+        let member: CircleMemberInfo = sqlx::query_as(
+            "SELECT circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status FROM circle_members WHERE circle_id = ? AND peer_id = ? AND status = 'active'",
+        )
+        .bind(&req.circle_id)
+        .bind(&req.sender_peer_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("db error: {e}"))?
+        .ok_or("caller is not an active member of this circle")?;
+
+        req.verify(&member.signing_public_key)?;
+
+        for env in &req.envelopes {
+            if env.circle_id == req.circle_id {
+                let _ = self.process_envelope(pool, env).await;
+            }
+        }
+
+        let known: std::collections::HashSet<&str> =
+            req.known_envelope_ids.iter().map(String::as_str).collect();
+        let all_local = Self::list_envelopes(pool, &req.circle_id).await?;
+        let missing: Vec<CircleEnvelopeWire> = all_local
+            .into_iter()
+            .filter(|e| !known.contains(e.envelope_id.as_str()))
+            .collect();
+
+        Ok(CircleBatchSyncResponse {
+            circle_id: req.circle_id.clone(),
+            envelopes: missing,
+        })
     }
 
     /// Invitee side: validate an out-of-band `MemberVouch` invite, generate a fresh
@@ -1443,7 +1586,13 @@ mod tests {
     }
 
     fn make_engine(onion: &str, seed: u8) -> CircleEngine {
-        CircleEngine::new(onion.to_string(), SigningKey::from_bytes(&[seed; 32]), None).unwrap()
+        CircleEngine::new(
+            onion.to_string(),
+            SigningKey::from_bytes(&[seed; 32]),
+            None,
+            None,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1479,7 +1628,10 @@ mod tests {
         assert_eq!(circle.current_epoch, 0);
 
         // 2. Alice invites Bob via MemberVouch URI
-        let (invite_bob, uri_bob) = alice.create_invite(&alice_db, &circle.circle_id, 3600).await.unwrap();
+        let (invite_bob, uri_bob) = alice
+            .create_invite(&alice_db, &circle.circle_id, 3600, None)
+            .await
+            .unwrap();
         assert!(uri_bob.starts_with(INVITE_URI_PREFIX));
         let decoded_bob_invite = CircleInvite::decode_uri(&uri_bob).unwrap();
         assert_eq!(decoded_bob_invite, invite_bob);
@@ -1516,7 +1668,10 @@ mod tests {
         }
 
         // 4. MemberVouch: Bob (not just steward Alice!) vouches for Carol and invites her
-        let (invite_carol, _) = bob.create_invite(&bob_db, &circle.circle_id, 3600).await.unwrap();
+        let (invite_carol, _) = bob
+            .create_invite(&bob_db, &circle.circle_id, 3600, None)
+            .await
+            .unwrap();
         let carol_req = carol.build_join_request(&invite_carol, "Carol").unwrap();
         let carol_resp = bob.accept_join_request(&bob_db, &carol_req).await.unwrap();
         assert_eq!(carol_resp.vouched_by_peer_id, bob.peer_id());
@@ -1616,7 +1771,10 @@ mod tests {
         let circle_b = alice.create_circle(&alice_db, "Circle B", "Alice").await.unwrap();
 
         // Bob joins Circle A only
-        let (inv_a, _) = alice.create_invite(&alice_db, &circle_a.circle_id, 3600).await.unwrap();
+        let (inv_a, _) = alice
+            .create_invite(&alice_db, &circle_a.circle_id, 3600, None)
+            .await
+            .unwrap();
         let req_a = bob.build_join_request(&inv_a, "Bob").unwrap();
         let resp_a = alice.accept_join_request(&alice_db, &req_a).await.unwrap();
         bob.complete_join(&bob_db, &inv_a, &resp_a).await.unwrap();

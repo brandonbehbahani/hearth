@@ -13,15 +13,68 @@
 
 <body>
     <header>
-        <h1>Hearth</h1>
-        <div id="status">{{ onion_address }}</div>
+        <div class="header-left">
+            <h1>Hearth</h1>
+            <div class="security-badges">
+                <span class="badge badge-ok" title="Hybrid Post-Quantum MLS Ciphersuite">{{ ciphersuite }}</span>
+                {% if vault_encrypted %}
+                <span class="badge badge-ok" title="Argon2id + ChaCha20-Poly1305 encryption at rest">VAULT: SEALED</span>
+                {% else %}
+                <span class="badge badge-warn" title="Set HEARTH_PASSPHRASE to encrypt keys on disk">VAULT: UNLOCKED</span>
+                {% endif %}
+                {% if restricted_discovery %}
+                <span class="badge badge-ok" title="Tor v3 Client Authorization active">TOR: DARK</span>
+                {% else %}
+                <span class="badge badge-warn" title="Restricted Discovery disabled">TOR: OPEN</span>
+                {% endif %}
+            </div>
+        </div>
+        <div id="status" title="Peer ID: {{ peer_id_short }}">{{ onion_address }}</div>
     </header>
 
     <main>
         <section id="sidebar">
             <div class="sidebar-section">
-                <h2>Peers</h2>
-                <div id="peer-list" hx-get="/peer-list" hx-trigger="load, every 5s">
+                <h2>Circles</h2>
+                <div id="circle-list">
+                    <div class="muted">Loading Circles...</div>
+                </div>
+            </div>
+
+            <div class="sidebar-section">
+                <h2>Create Circle</h2>
+                <form id="create-circle-form">
+                    <div class="input-group">
+                        <label for="circle-name-input">Circle Name</label>
+                        <input id="circle-name-input" type="text" name="name" placeholder="NEIGHBORHOOD" required>
+                    </div>
+                    <div class="input-group">
+                        <label for="creator-name-input">Your Name</label>
+                        <input id="creator-name-input" type="text" name="display_name" placeholder="YOUR_NAME" required>
+                    </div>
+                    <button type="submit" class="sidebar-btn">Create Circle</button>
+                </form>
+            </div>
+
+            <div class="sidebar-section">
+                <h2>Join (MemberVouch)</h2>
+                <form id="join-circle-form">
+                    <div class="input-group">
+                        <label for="invite-uri-input">Invite URI</label>
+                        <input id="invite-uri-input" type="text" name="invite_uri" placeholder="hearth://circle-invite/v1/..." required>
+                    </div>
+                    <div class="input-group">
+                        <label for="join-name-input">Your Name</label>
+                        <input id="join-name-input" type="text" name="display_name" placeholder="YOUR_NAME" required>
+                    </div>
+                    <button type="submit" class="sidebar-btn">Join Circle</button>
+                </form>
+                <div id="circle-feedback" class="feedback"></div>
+            </div>
+
+            <details class="sidebar-section">
+                <summary class="legacy-summary">Legacy Peers ({{ peers.len() }})</summary>
+                <div id="peer-list" hx-get="/peer-list" hx-trigger="load, every 15s">
                     {% for peer in peers %}
                     <div class="peer-item" title="{{ peer.onion_address }}">
                         <span class="peer-nick">{{ peer.nickname }}</span>
@@ -29,10 +82,6 @@
                     </div>
                     {% endfor %}
                 </div>
-            </div>
-
-            <div class="sidebar-section">
-                <h2>Connect</h2>
                 <form id="connect-form" hx-post="/connect" hx-target="#peer-list" hx-swap="innerHTML">
                     <div class="input-group">
                         <label>Nick</label>
@@ -44,30 +93,46 @@
                     </div>
                     <button type="submit" class="sidebar-btn">Link</button>
                 </form>
-            </div>
+            </details>
         </section>
 
         <section id="chat-container">
-            <div id="message-feed" hx-get="/messages" hx-trigger="load, every 2s" hx-swap="innerHTML">
-                <div class="message" style="color: #666;">
+            <div id="circle-bar" class="circle-bar">
+                <div class="circle-bar-info">
+                    <strong id="active-circle-name">Select or Create a Circle</strong>
+                    <span id="active-circle-meta" class="muted">Hybrid PQ MLS · MemberVouch · Join-Epoch Forward Secrecy</span>
+                </div>
+                <div class="circle-bar-actions">
+                    <button id="issue-invite-btn" type="button" class="action-btn" disabled>Issue Vouch Invite</button>
+                    <button id="toggle-members-btn" type="button" class="action-btn" disabled>Members</button>
+                </div>
+            </div>
+
+            <div id="invite-box" class="invite-box hidden">
+                <div class="invite-box-row">
+                    <span>SINGLE-USE MEMBERVOUCH INVITE (INCLUDES TOR CLIENT AUTH):</span>
+                    <button id="copy-invite-btn" type="button" class="action-btn">Copy</button>
+                    <button id="close-invite-btn" type="button" class="action-btn">Close</button>
+                </div>
+                <textarea id="invite-uri-output" readonly rows="3"></textarea>
+            </div>
+
+            <div id="members-panel" class="members-panel hidden"></div>
+
+            <div id="message-feed">
+                <div class="message muted">
                     <span class="user">SYSTEM</span>
-                    <span class="text">Connecting to network...</span>
+                    <span class="text">Create a Circle or redeem a MemberVouch invite URI to start an encrypted session.</span>
                 </div>
             </div>
         </section>
     </main>
 
     <footer>
-        <form id="chat-form" hx-post="/send" hx-swap="none"
-            enctype="multipart/form-data">
-            <input type="text" name="content" placeholder="Type a message..." autocomplete="off" autofocus>
-
-            <label class="file-upload-label" for="attachment" title="Attach Image">
-                📎
-                <input type="file" name="attachment" id="attachment" accept="image/*">
-            </label>
-
-            <button type="submit">Send</button>
+        <form id="circle-chat-form">
+            <input id="circle-author-input" type="text" placeholder="Your name" autocomplete="off">
+            <input id="circle-msg-input" type="text" placeholder="Select a Circle to send a hybrid PQ encrypted message..." autocomplete="off" disabled>
+            <button id="circle-send-btn" type="submit" disabled>Send</button>
         </form>
     </footer>
 

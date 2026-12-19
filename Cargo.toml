@@ -16,9 +16,12 @@ serde_json = "1.0"
 hex = "0.4"
 base64 = "0.22"
 anyhow = "1.0"
-arti-client = { version = "0.26.0", features = ["tokio", "native-tls", "onion-service-service", "onion-service-client", "experimental-api"] }
+arti-client = { version = "0.26.0", features = ["tokio", "native-tls", "onion-service-service", "onion-service-client", "restricted-discovery", "keymgr", "experimental-api"] }
 tor-rtcompat = "0.26.0"
-tor-hsservice = "0.26.0"
+tor-hsservice = { version = "0.26.0", features = ["restricted-discovery"] }
+tor-hscrypto = "0.26.0"
+tor-config = "0.26.0"
+tor-keymgr = "0.26.0"
 tor-llcrypto = "0.26.0"
 tor-cell = "0.26.0"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
@@ -36,3 +39,5 @@ openmls_memory_storage = { version = "0.6.0", features = ["persistence", "draft-
 openmls_traits = { version = "0.6.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 tls_codec = "0.5"
 blake3 = "1.8"
+argon2 = "0.5"
+zeroize = "1.9"
