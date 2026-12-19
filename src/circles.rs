@@ -15,6 +15,7 @@ use sqlx::{FromRow, SqlitePool};
 use tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 
 use crate::bridges::{BridgeShareAttestation, VouchedIntroduction};
+use crate::qr::safety_number_with_qr;
 use crate::vault::Vault;
 use crate::{decode_hex_32, decode_hex_64, is_valid_onion_address, parse_verifying_key, push_len_prefixed};
 
@@ -129,6 +130,7 @@ pub async fn init_circle_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             vouched_by TEXT NOT NULL,
             joined_epoch INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL DEFAULT 'active',
+            verified BOOLEAN NOT NULL DEFAULT 0,
             PRIMARY KEY (circle_id, peer_id),
             FOREIGN KEY(circle_id) REFERENCES circles(circle_id) ON DELETE CASCADE
         );
@@ -179,6 +181,10 @@ pub async fn init_circle_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+
+    let _ = sqlx::query("ALTER TABLE circle_members ADD COLUMN verified BOOLEAN NOT NULL DEFAULT 0")
+        .execute(pool)
+        .await;
 
     Ok(())
 }
@@ -455,6 +461,8 @@ pub struct CircleMemberInfo {
     pub vouched_by: String,
     pub joined_epoch: i64,
     pub status: String,
+    #[sqlx(default)]
+    pub verified: bool,
 }
 
 #[derive(FromRow, Serialize, Deserialize, Clone, Debug)]
@@ -562,6 +570,8 @@ pub struct CircleBatchSyncRequest {
     pub sender_peer_id: String,
     pub known_envelope_ids: Vec<String>,
     pub envelopes: Vec<CircleEnvelopeWire>,
+    #[serde(default)]
+    pub cover_padding: Option<String>,
     pub signature: String,
 }
 
@@ -578,6 +588,13 @@ impl CircleBatchSyncRequest {
         buf.extend_from_slice(&(self.envelopes.len() as u32).to_be_bytes());
         for env in &self.envelopes {
             push_len_prefixed(&mut buf, env.envelope_id.as_bytes());
+        }
+        match self.cover_padding.as_deref() {
+            Some(pad) => {
+                buf.push(1);
+                push_len_prefixed(&mut buf, pad.as_bytes());
+            }
+            None => buf.push(0),
         }
         buf
     }
@@ -708,7 +725,7 @@ impl CircleEngine {
         .ok_or("source circle not found")?;
 
         let member: CircleMemberInfo = sqlx::query_as(
-            "SELECT circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status FROM circle_members WHERE circle_id = ? AND peer_id = ? AND status = 'active'",
+            "SELECT circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status, verified FROM circle_members WHERE circle_id = ? AND peer_id = ? AND status = 'active'",
         )
         .bind(source_circle_id)
         .bind(introduced_peer_id)
@@ -1005,15 +1022,69 @@ impl CircleEngine {
         circle_id: &str,
         known_envelope_ids: Vec<String>,
         envelopes: Vec<CircleEnvelopeWire>,
+        include_cover_padding: bool,
     ) -> CircleBatchSyncRequest {
+        // When no new real envelopes are being sent and cover traffic is active, attach
+        // random 1 KiB fixed-bucket cover padding so idle sync ticks match active traffic size.
+        let cover_padding = if include_cover_padding && envelopes.is_empty() {
+            let mut pad = vec![0u8; 768];
+            rand::rngs::OsRng.fill_bytes(&mut pad);
+            Some(BASE64_STANDARD.encode(pad))
+        } else {
+            None
+        };
+
         CircleBatchSyncRequest {
             circle_id: circle_id.to_string(),
             sender_peer_id: self.peer_id.clone(),
             known_envelope_ids,
             envelopes,
+            cover_padding,
             signature: String::new(),
         }
         .sign(&self.ed25519_signing_key)
+    }
+
+    /// Compute the symmetric 60-digit Safety Number and scannable SVG QR data URI
+    /// between this node and a Circle member for out-of-band in-person verification.
+    pub async fn member_safety_number(
+        &self,
+        pool: &SqlitePool,
+        circle_id: &str,
+        target_peer_id: &str,
+    ) -> Result<(String, String, bool), String> {
+        let member: CircleMemberInfo = sqlx::query_as(
+            "SELECT circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status, verified FROM circle_members WHERE circle_id = ? AND peer_id = ?",
+        )
+        .bind(circle_id)
+        .bind(target_peer_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("db error: {e}"))?
+        .ok_or("member not found in circle")?;
+
+        let my_pk = hex::encode(self.ed25519_signing_key.verifying_key().to_bytes());
+        let (number, qr_svg) =
+            safety_number_with_qr(&self.peer_id, &my_pk, &member.peer_id, &member.signing_public_key)?;
+        Ok((number, qr_svg, member.verified))
+    }
+
+    pub async fn set_member_verified(
+        pool: &SqlitePool,
+        circle_id: &str,
+        target_peer_id: &str,
+        verified: bool,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE circle_members SET verified = ? WHERE circle_id = ? AND peer_id = ?",
+        )
+        .bind(verified)
+        .bind(circle_id)
+        .bind(target_peer_id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db update verified failed: {e}"))?;
+        Ok(())
     }
 
     /// Authenticate a Circle batch sync request against active Circle members,
@@ -1024,7 +1095,7 @@ impl CircleEngine {
         req: &CircleBatchSyncRequest,
     ) -> Result<CircleBatchSyncResponse, String> {
         let member: CircleMemberInfo = sqlx::query_as(
-            "SELECT circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status FROM circle_members WHERE circle_id = ? AND peer_id = ? AND status = 'active'",
+            "SELECT circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status, verified FROM circle_members WHERE circle_id = ? AND peer_id = ? AND status = 'active'",
         )
         .bind(&req.circle_id)
         .bind(&req.sender_peer_id)
@@ -1655,7 +1726,7 @@ impl CircleEngine {
         circle_id: &str,
     ) -> Result<Vec<CircleMemberInfo>, String> {
         sqlx::query_as(
-            "SELECT circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status FROM circle_members WHERE circle_id = ? ORDER BY joined_epoch ASC",
+            "SELECT circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status, verified FROM circle_members WHERE circle_id = ? ORDER BY joined_epoch ASC",
         )
         .bind(circle_id)
         .fetch_all(pool)

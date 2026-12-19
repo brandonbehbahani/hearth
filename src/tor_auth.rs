@@ -1,5 +1,7 @@
 use std::str::FromStr;
 
+use arti_client::config::pt::TransportConfigBuilder;
+use arti_client::config::{BridgeConfigBuilder, CfgPath, TorClientConfig};
 use arti_client::TorClient;
 use rand::RngCore;
 use sqlx::SqlitePool;
@@ -203,6 +205,67 @@ pub fn install_client_discovery_secret(
     Ok(())
 }
 
+/// Build an Arti `TorClientConfig`, optionally enabling Tor bridges and pluggable
+/// transports (`obfs4` / `snowflake`) from `HEARTH_TOR_BRIDGES`, `HEARTH_TOR_PT_OBFS4`,
+/// and `HEARTH_TOR_PT_SNOWFLAKE` for censored networks.
+pub fn build_tor_client_config_from_env() -> Result<(TorClientConfig, usize), String> {
+    let raw_bridges = std::env::var("HEARTH_TOR_BRIDGES").unwrap_or_default();
+    let obfs4_path = std::env::var("HEARTH_TOR_PT_OBFS4")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let snowflake_path = std::env::var("HEARTH_TOR_PT_SNOWFLAKE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    build_tor_client_config(&raw_bridges, obfs4_path.as_deref(), snowflake_path.as_deref())
+}
+
+pub fn build_tor_client_config(
+    raw_bridges: &str,
+    obfs4_binary: Option<&str>,
+    snowflake_binary: Option<&str>,
+) -> Result<(TorClientConfig, usize), String> {
+    let lines: Vec<&str> = raw_bridges
+        .split(['\n', ';'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+
+    if lines.is_empty() {
+        return Ok((TorClientConfig::default(), 0));
+    }
+
+    let mut builder = TorClientConfig::builder();
+    for line in &lines {
+        let parsed: BridgeConfigBuilder = line
+            .parse()
+            .map_err(|e| format!("invalid Tor bridge line '{line}': {e}"))?;
+        builder.bridges().bridges().push(parsed);
+    }
+
+    if let Some(path) = obfs4_binary {
+        let mut transport = TransportConfigBuilder::default();
+        transport
+            .protocols(vec!["obfs4".parse().map_err(|e| format!("bad pt proto: {e}"))?])
+            .path(CfgPath::new(path.to_string()))
+            .run_on_startup(true);
+        builder.bridges().transports().push(transport);
+    }
+
+    if let Some(path) = snowflake_binary {
+        let mut transport = TransportConfigBuilder::default();
+        transport
+            .protocols(vec!["snowflake".parse().map_err(|e| format!("bad pt proto: {e}"))?])
+            .path(CfgPath::new(path.to_string()))
+            .run_on_startup(true);
+        builder.bridges().transports().push(transport);
+    }
+
+    let config = builder
+        .build()
+        .map_err(|e| format!("failed to build TorClientConfig with bridges: {e}"))?;
+    Ok((config, lines.len()))
+}
+
 /// Build a valid `HsClientNickname` slug for an invite ID prefix.
 pub fn invite_auth_slug(invite_id_hex: &str) -> String {
     let prefix = &invite_id_hex[..invite_id_hex.len().min(16)];
@@ -251,5 +314,19 @@ mod tests {
         // Bob's key is removed; bootstrap self-key ensures restricted discovery stays valid
         assert!(after.iter().all(|(s, _)| s != &slug));
         assert!(after.iter().any(|(s, _)| s == "hearth-self"));
+    }
+
+    #[test]
+    fn tor_client_config_parses_obfs4_bridge_lines() {
+        let (default_cfg, count0) = build_tor_client_config("", None, None).unwrap();
+        assert_eq!(count0, 0);
+        let _ = default_cfg;
+
+        let sample_bridge = "Bridge obfs4 192.0.2.55:38114 316E643333645F6D79216558614D3931657A5F5F cert=YXJlIGZyZXF1ZW50bHkgZnVsbCBvZiBsaXR0bGUgbWVzc2FnZXMgeW91IGNhbiBmaW5kLg iat-mode=0";
+        let (_bridge_cfg, count1) =
+            build_tor_client_config(sample_bridge, Some("/usr/bin/obfs4proxy"), None).unwrap();
+        assert_eq!(count1, 1);
+
+        assert!(build_tor_client_config("not a valid bridge", None, None).is_err());
     }
 }

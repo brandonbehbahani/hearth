@@ -15,7 +15,7 @@ Hearth flips those defaults:
 - **Dark by default (Tor v3 Restricted Discovery):** Nodes embed [Arti](https://gitlab.torproject.org/tpo/core/arti) and encrypt their onion descriptors for authorized peers only. Uninvited scanners and crawlers cannot even discover your node's introduction points.
 - **Hybrid Post-Quantum Group Encryption:** Every Circle uses [OpenMLS](https://openmls.tech/) (RFC 9420) with **X-Wing (`ML-KEM-768 + X25519`)**, **256-bit `ChaCha20-Poly1305`**, **`SHA-384`**, and **`ML-DSA-44`** signatures—protecting against both classical and future "harvest now, decrypt later" quantum threats.
 - **Strict Join-Epoch Forward Secrecy:** New members only see messages from the epoch they join. Removing a member advances the epoch and revokes their Tor discovery key live.
-- **Local-First & Zero External Dependencies:** Runs as a single Rust binary with a local SQLite database and a local-only web UI (`127.0.0.1:3000`) with vendored assets and strict CSP headers—no external CDNs.
+- **Local-First & Zero External Dependencies:** Runs as a single Rust binary with a local SQLite database and a local-only web UI (`127.0.0.1:3000`) with zero third-party JS libraries, no external CDNs, and strict CSP headers.
 
 ---
 
@@ -33,19 +33,20 @@ Hearth flips those defaults:
 
 ```mermaid
 flowchart LR
-    Browser["Local Browser\nhttp://127.0.0.1:3000"] --> UI["Local UI Server\n(CSP + Vendored HTMX)\n/, /circles/*, /assets/*"]
+    Browser["Local Browser\nhttp://127.0.0.1:3000"] --> UI["Local UI Server\n(CSP + Zero-Dep JS + QR SVG)\n/, /circles/*, /bridges/*"]
     UI --> Engine["CircleEngine (OpenMLS)\nML-KEM-768+X25519 · ML-DSA-44"]
-    Engine --> DB[("SQLite (chat.db)\nCircles · Members · DAG Envelopes")]
+    Engine --> DB[("SQLite (chat.db)\nEncrypted Messages · DAG Envelopes")]
     Engine --> Vault["Vault (Argon2id + ChaCha20)\nidentity.key · mls_store.json"]
 
-    TorNet(("Tor Network\nRestricted Discovery")) <--> P2P["Internal P2P Listener\n127.0.0.1:<ephemeral>\n/api/v1/circle/* ONLY"]
+    TorNet(("Tor Network\nRestricted Discovery + Bridges")) <--> P2P["Isolated P2P Listener\n/api/v1/circle/* ONLY"]
+    LAN(("Optional LAN Multicast\nBlinded MLS Tags")) <-.-> P2P
     P2P --> Engine
 ```
 
 ### Network & Process Isolation
 Hearth runs **two completely separate HTTP servers**:
 1. **Local UI (`127.0.0.1:3000`)** — serves the web interface and local Circle management endpoints. It is **never** exposed to Tor.
-2. **Tor P2P Listener (`127.0.0.1:<ephemeral>`)** — receives incoming Tor onion service streams and exposes **only** authenticated P2P protocol routes (`/api/v1/circle/join`, `/api/v1/circle/envelope`, `/api/v1/circle/sync`, and legacy `/api/sync`) with a 4 MiB body limit.
+2. **Isolated P2P Listener (`127.0.0.1:<ephemeral>`, or `0.0.0.0:<ephemeral>` only when `HEARTH_LAN_SYNC=1`)** — receives incoming Tor onion service streams (and optional local LAN sync) and exposes **only** authenticated P2P protocol routes (`/api/v1/circle/join`, `/api/v1/circle/envelope`, `/api/v1/circle/sync`) with a 4 MiB body limit. Legacy classical global chat has been retired so 100% of traffic uses hybrid post-quantum MLS.
 
 ---
 
@@ -56,16 +57,16 @@ Hearth runs **two completely separate HTTP servers**:
 | **Group Confidentiality** | OpenMLS `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` | Hybrid classical + post-quantum forward secrecy and post-compromise healing via TreeKEM. |
 | **Authentication & Provenance** | Ed25519 `PeerId` (`BLAKE3` derived) bound into MLS `BasicCredential` leaf nodes + `ML-DSA-44` | Prevents impersonation, message forgery, and unauthenticated key overwrites. |
 | **Admission Control** | Signed single-use, expiring `hearth://circle-invite/v1/...` URIs; secrets stored as `BLAKE3` hashes | Stops Sybil/bot swarms and replay attacks; preserves `vouched_by` accountability. |
-| **Network Privacy** | Embedded Arti Tor v3 + Restricted Discovery (`descriptor:x25519:...`) with live `reconfigure()` | Hides IP/social graphs and makes nodes unreachable to uninvited scanners/crawlers. |
-| **Traffic Analysis Resistance** | Fixed-bucket payload padding (`1 / 4 / 16 / 64 / 512 KiB`) + 30s batched Circle DAG sync | Obscures exact message sizes and improves offline delivery resilience. |
-| **Secrets & DB at Rest** | `HEARTH_VAULT_V1` (Argon2id 64 MiB + ChaCha20-Poly1305) + `HEARTH_DB_V1` per-row ChaCha20-Poly1305 bound to `envelope_id` AAD | Seals `identity.key`, `encryption.key`, `mls_store.json`, AND `circle_messages.content` in `chat.db`; fails closed on wrong passphrase. |
-| **Local Web UI** | Vendored `htmx.min.js`, zero external CDNs, `script-src 'self'`, `allowEval: false`, `textContent` DOM rendering | Blocks XSS, supply-chain leaks, and accidental external metadata leakage. |
+| **Network Privacy** | Embedded Arti Tor v3 + Restricted Discovery (`descriptor:x25519:...`) + optional Tor Bridges (`obfs4` / `snowflake`) | Hides IP/social graphs, bypasses Tor censorship, and makes nodes unreachable to uninvited scanners. |
+| **Traffic Analysis Resistance** | Pure batched fixed-interval sync (`30s`) + fixed-bucket payload padding (`1–512 KiB`) + 1 KiB idle cover traffic | Eliminates send-burst timing leaks and obscures exact message lengths. |
+| **Off-Grid Resilience** | Optional LAN multicast discovery (`HEARTH_LAN_SYNC=1`) broadcasting only blinded MLS-exported tags | Syncs Circle messages directly on local Wi-Fi even if the internet or Tor is down, without leaking Circle names. |
+| **In-Person Verification** | Pure-Rust SVG QR codes (invites, introductions, safety numbers) + symmetric 60-digit Safety Numbers | Enables out-of-band human verification to defeat AI impersonation and MITM attacks. |
+| **Secrets & DB at Rest** | `HEARTH_VAULT_V1` (Argon2id 64 MiB + ChaCha20-Poly1305) + `HEARTH_DB_V1` per-row ChaCha20-Poly1305 bound to `envelope_id` AAD | Seals `identity.key`, `mls_store.json`, AND `circle_messages.content` in `chat.db`; fails closed on wrong passphrase. |
+| **Local Web UI** | Zero third-party JS libraries, zero external CDNs, `script-src 'self'`, `img-src 'self' data:`, `textContent` DOM rendering | Blocks XSS, supply-chain leaks, and accidental external metadata leakage. |
 
 > [!NOTE]
-> **Known Current Limitations (In Progress):**
-> - Metadata columns in `chat.db` (such as Circle names and display names) remain unencrypted SQLite columns while `circle_messages.content` and all key files are AEAD-encrypted when `HEARTH_PASSPHRASE` is set.
-> - Live send still performs direct peer fan-out alongside the 30-second batched sync; pure batched sync + cover traffic is planned for stronger timing-correlation resistance.
-> - Legacy global peer endpoints (`/send`, `/api/sync`) remain available during migration and will be retired once Circles fully replace global chat.
+> **Security Scope & Status:**
+> - Metadata columns in `chat.db` (such as Circle names and display names) remain standard SQLite columns while `circle_messages.content` and all key material (`identity.key`, `mls_store.json`) are AEAD-encrypted when `HEARTH_PASSPHRASE` is set.
 > - Hearth is an experimental community project and has **not** undergone a formal third-party cryptographic audit.
 
 ---
@@ -139,8 +140,14 @@ cargo test
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `HEARTH_PASSPHRASE` | *(unset)* | Passphrase used by Argon2id + ChaCha20-Poly1305 to seal `identity.key`, `encryption.key`, and `mls_store.json`. Automatically migrates existing plaintext key files and fails closed if a sealed file is opened without the right passphrase. |
+| `HEARTH_PASSPHRASE` | *(unset)* | Passphrase used by Argon2id + ChaCha20-Poly1305 to seal `identity.key`, `mls_store.json`, and `circle_messages.content` in `chat.db`. Fails closed if a sealed file or DB row is opened without the right passphrase. |
 | `HEARTH_RESTRICTED_DISCOVERY` | `1` (enabled) | Enables Tor v3 Client Authorization (dark mode). Set to `0`, `false`, or `off` to disable. |
+| `HEARTH_COVER_TRAFFIC` | `1` (enabled) | Sends 1 KiB fixed-bucket signed cover padding on idle batched sync ticks. Set to `0` to disable. |
+| `HEARTH_SYNC_INTERVAL_SECS` | `30` | Steady cadence (5–300s) for batched Circle, Lantern, and LAN sync ticks. |
+| `HEARTH_LAN_SYNC` | `0` (disabled) | Set to `1` to enable blinded-tag UDP multicast discovery (`239.255.77.77:5354`) and direct off-grid LAN Circle sync. |
+| `HEARTH_TOR_BRIDGES` | *(unset)* | Optional newline- or `;`-separated Tor bridge lines (`Bridge obfs4 ...`) for censored networks. |
+| `HEARTH_TOR_PT_OBFS4` | *(unset)* | Optional path to local `obfs4proxy` / `lyrebird` binary for `obfs4` bridges. |
+| `HEARTH_TOR_PT_SNOWFLAKE` | *(unset)* | Optional path to local `snowflake-client` binary for `snowflake` bridges. |
 | `HEARTH_MODE` | *(unset)* | Set to `lantern` (or pass `--mode lantern`) to run as a headless zero-knowledge Lantern relay. |
 | `RUST_LOG` | `hearth=debug` | Standard `tracing_subscriber` log filter. |
 
@@ -151,19 +158,18 @@ cargo test
 ```text
 Hearth/
 ├── src/
-│   ├── main.rs        # Bootstrapping, isolated UI/P2P routers, --mode lantern daemon, CSP middleware, sync workers
+│   ├── main.rs        # Bootstrapping, isolated UI/P2P routers, --mode lantern daemon, batched cover-traffic sync
 │   ├── circles.rs     # Multi-Circle SQLite schema, hybrid PQ OpenMLS engine, MemberVouch protocol, DAG envelopes
 │   ├── lantern.rs     # Zero-knowledge store-and-forward Lantern relay (blinded tags, MLS-exported tokens, TTL/quotas)
 │   ├── bridges.rs     # Cross-Circle VouchedIntroduction URIs and consent-gated BridgeShare attestations
-│   ├── tor_auth.rs    # Tor v3 Restricted Discovery config, live reconfigure, and client keystore management
+│   ├── lan.rs         # Opt-in blinded MLS-tag UDP multicast discovery & direct off-grid LAN sync
+│   ├── qr.rs          # Pure-Rust SVG QR data-URI renderer & 60-digit symmetric Safety Numbers
+│   ├── tor_auth.rs    # Tor v3 Restricted Discovery, live reconfigure, client keystore, & Tor PT bridge config
 │   └── vault.rs       # Argon2id + ChaCha20-Poly1305 at-rest key & SQLite message encryption
 ├── templates/
-│   ├── index.html     # Local Circle UI with security posture badges and MemberVouch forms
-│   ├── peer_list.html # Legacy peer list partial
-│   └── message_list.html
+│   └── index.html     # Local Circle UI with security badges, QR invites, Safety Numbers, Lanterns & Bridges
 ├── assets/
-│   ├── app.js         # CSP-strict frontend logic (no inline JS, no eval, textContent rendering)
-│   ├── htmx.min.js    # Vendored HTMX 1.9.10 (zero external CDN requests)
+│   ├── app.js         # Zero-dependency CSP-strict frontend logic (no inline JS, no eval, textContent rendering)
 │   └── style.css      # Monochrome terminal styling
 ├── migrations/        # Initial SQLite schema reference
 └── Cargo.toml
@@ -178,9 +184,11 @@ Hearth/
 - `POST /circles/join` — Redeem a `MemberVouch` invite URI over Tor
 - `GET /circles/:id/messages` / `POST /circles/:id/messages` — Read or send hybrid PQ MLS encrypted messages
 - `POST /circles/:id/remove` — Evict a member (rotates MLS epoch + revokes Tor discovery key)
+- `GET /circles/:id/members/:peer_id/safety-number` — Compute symmetric 60-digit Safety Number + SVG QR code
+- `POST /circles/:id/members/:peer_id/verify` — Mark or unmark a Circle member as verified in person
 - `GET /circles/:id/lanterns` / `POST /circles/:id/lanterns` — List or attach zero-knowledge Lantern relays for a Circle
 - `POST /circles/:id/bridge-share` — Consent-gated `BridgeShare` of a `shareable: true` message into another Circle
-- `POST /bridges/introduction` / `POST /bridges/verify-introduction` — Issue or verify signed `hearth://bridge-intro/v1/...` cross-Circle introductions
+- `POST /bridges/introduction` / `POST /bridges/verify-introduction` — Issue (with QR) or verify signed `hearth://bridge-intro/v1/...` cross-Circle introductions
 
 **Tor P2P Listener (internal ephemeral port, Tor-facing only):**
 - `POST /api/v1/circle/join` — Redeem a valid `MemberVouch` invite and return an MLS `Welcome` + `Commit`
@@ -202,6 +210,6 @@ Hearth/
 - [x] AEAD-encrypt `circle_messages.content` at rest in `chat.db` (`HEARTH_DB_V1`, bound to `envelope_id` AAD)
 - [x] **Lanterns (`--mode lantern`):** Always-on zero-knowledge store-and-forward relays with MLS-exported blinded tags, rotating tokens, TTL, and quotas
 - [x] **Bridges:** Cross-Circle `VouchedIntroduction` URIs and consent-gated `BridgeShare` cross-posts
-- [ ] Retire legacy global chat endpoints and add cover traffic / pure batched send mode
-- [ ] **Local / Off-Grid Transport:** Optional LAN mDNS sync alongside Tor + Tor pluggable transports/bridges
-- [ ] QR code rendering/scanning for in-person `MemberVouch` onboarding and safety-number verification
+- [x] Retire legacy classical global chat (`crypto_box`) and run pure fixed-interval batched sync with 1 KiB idle cover traffic
+- [x] **Local / Off-Grid Transport:** Opt-in blinded LAN multicast sync (`HEARTH_LAN_SYNC=1`) + Tor pluggable transport bridges (`obfs4` / `snowflake`)
+- [x] **QR & In-Person Verification:** Pure-Rust SVG QR codes for `MemberVouch` invites, Bridge introductions, and symmetric 60-digit Safety Numbers

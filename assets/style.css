@@ -543,3 +543,56 @@ input[type="file"] {
     padding: 0.15rem 0.4rem;
     cursor: pointer;
 }
+
+.invite-qr-layout {
+    display: flex;
+    gap: 1rem;
+    align-items: flex-start;
+}
+
+.qr-img {
+    width: 140px;
+    height: 140px;
+    border: 2px solid var(--fg);
+    background: #fff;
+    flex-shrink: 0;
+}
+
+.safety-details {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+
+.safety-digits {
+    margin: 0;
+    padding: 0.6rem;
+    border: 1px solid #333;
+    background: #000;
+    color: #2ecc71;
+    font-size: 0.9rem;
+    letter-spacing: 0.08em;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.member-actions {
+    display: flex;
+    gap: 0.4rem;
+}
+
+.mini-btn {
+    background: transparent;
+    color: #9ad;
+    border: 1px solid #555;
+    padding: 0.2rem 0.5rem;
+    font-family: inherit;
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    cursor: pointer;
+}
+
+.mini-btn:hover {
+    border-color: var(--fg);
+    color: var(--fg);
+}

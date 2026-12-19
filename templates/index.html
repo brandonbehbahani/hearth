@@ -6,7 +6,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="htmx-config" content='{"allowEval":false,"selfRequestsOnly":true}'>
     <title>HEARTH</title>
-    <script src="/assets/htmx.min.js" defer></script>
     <script src="/assets/app.js" defer></script>
     <link rel="stylesheet" href="/assets/style.css">
 </head>
@@ -18,14 +17,24 @@
             <div class="security-badges">
                 <span class="badge badge-ok" title="Hybrid Post-Quantum MLS Ciphersuite">{{ ciphersuite }}</span>
                 {% if vault_encrypted %}
-                <span class="badge badge-ok" title="Argon2id + ChaCha20-Poly1305 encryption at rest">VAULT: SEALED</span>
+                <span class="badge badge-ok" title="Argon2id + ChaCha20-Poly1305 encryption at rest (keys + chat.db)">VAULT: SEALED</span>
                 {% else %}
-                <span class="badge badge-warn" title="Set HEARTH_PASSPHRASE to encrypt keys on disk">VAULT: UNLOCKED</span>
+                <span class="badge badge-warn" title="Set HEARTH_PASSPHRASE to encrypt keys &amp; chat.db on disk">VAULT: UNLOCKED</span>
                 {% endif %}
                 {% if restricted_discovery %}
                 <span class="badge badge-ok" title="Tor v3 Client Authorization active">TOR: DARK</span>
                 {% else %}
                 <span class="badge badge-warn" title="Restricted Discovery disabled">TOR: OPEN</span>
+                {% endif %}
+                {% if cover_traffic %}
+                <span class="badge badge-ok" title="Pure batched fixed-interval sync with 1 KiB idle cover traffic">COVER: ON</span>
+                {% else %}
+                <span class="badge badge-warn" title="Cover traffic disabled">COVER: OFF</span>
+                {% endif %}
+                {% if lan_enabled %}
+                <span class="badge badge-ok" title="Blinded MLS-tag LAN off-grid sync active">LAN: ON</span>
+                {% else %}
+                <span class="badge" title="Set HEARTH_LAN_SYNC=1 for local off-grid LAN sync">LAN: OFF</span>
                 {% endif %}
             </div>
         </div>
@@ -73,26 +82,15 @@
             </div>
 
             <details class="sidebar-section">
-                <summary class="legacy-summary">Legacy Peers ({{ peers.len() }})</summary>
-                <div id="peer-list" hx-get="/peer-list" hx-trigger="load, every 15s">
-                    {% for peer in peers %}
-                    <div class="peer-item" title="{{ peer.onion_address }}">
-                        <span class="peer-nick">{{ peer.nickname }}</span>
-                        <span class="peer-status">●</span>
-                    </div>
-                    {% endfor %}
-                </div>
-                <form id="connect-form" hx-post="/connect" hx-target="#peer-list" hx-swap="innerHTML">
+                <summary class="legacy-summary">Verify Bridge Intro</summary>
+                <form id="verify-intro-form">
                     <div class="input-group">
-                        <label>Nick</label>
-                        <input type="text" name="nickname" placeholder="PEER_ID" required>
+                        <label for="verify-intro-uri">Intro URI</label>
+                        <input id="verify-intro-uri" type="text" placeholder="hearth://bridge-intro/v1/..." required>
                     </div>
-                    <div class="input-group">
-                        <label>Address</label>
-                        <input type="text" name="onion_address" placeholder="ONION_ADDR" required>
-                    </div>
-                    <button type="submit" class="sidebar-btn">Link</button>
+                    <button type="submit" class="sidebar-btn">Verify Vouch</button>
                 </form>
+                <div id="verify-intro-result" class="feedback"></div>
             </details>
         </section>
 
@@ -111,11 +109,29 @@
 
             <div id="invite-box" class="invite-box hidden">
                 <div class="invite-box-row">
-                    <span>SINGLE-USE MEMBERVOUCH INVITE (INCLUDES TOR CLIENT AUTH):</span>
+                    <span id="invite-box-title">SINGLE-USE MEMBERVOUCH INVITE (INCLUDES TOR CLIENT AUTH):</span>
                     <button id="copy-invite-btn" type="button" class="action-btn">Copy</button>
                     <button id="close-invite-btn" type="button" class="action-btn">Close</button>
                 </div>
-                <textarea id="invite-uri-output" readonly rows="3"></textarea>
+                <div class="invite-qr-layout">
+                    <img id="invite-qr-img" class="qr-img hidden" alt="Scannable QR Code">
+                    <textarea id="invite-uri-output" readonly rows="4"></textarea>
+                </div>
+            </div>
+
+            <div id="safety-box" class="invite-box hidden">
+                <div class="invite-box-row">
+                    <span id="safety-box-title">SAFETY NUMBER VERIFICATION</span>
+                    <button id="toggle-verified-btn" type="button" class="action-btn">Mark Verified</button>
+                    <button id="close-safety-btn" type="button" class="action-btn">Close</button>
+                </div>
+                <div class="invite-qr-layout">
+                    <img id="safety-qr-img" class="qr-img" alt="Safety Number QR">
+                    <div class="safety-details">
+                        <div class="muted">Compare these 60 digits (or scan the QR) in person with your peer:</div>
+                        <pre id="safety-number-output" class="safety-digits"></pre>
+                    </div>
+                </div>
             </div>
 
             <div id="lanterns-panel" class="members-panel hidden">
@@ -132,7 +148,7 @@
             <div id="message-feed">
                 <div class="message muted">
                     <span class="user">SYSTEM</span>
-                    <span class="text">Create a Circle or redeem a MemberVouch invite URI to start an encrypted session.</span>
+                    <span class="text">Create a Circle or redeem a MemberVouch invite URI to start a hybrid post-quantum encrypted session.</span>
                 </div>
             </div>
         </section>
@@ -149,11 +165,6 @@
             <button id="circle-send-btn" type="submit" disabled>Send</button>
         </form>
     </footer>
-
-    <!-- Lightbox Container -->
-    <div id="lightbox">
-        <img id="lightbox-img" src="" alt="Full size image">
-    </div>
 </body>
 
 </html>

@@ -1,6 +1,7 @@
 let activeCircleId = null;
 let cachedCircles = [];
 let shouldAutoScroll = true;
+let activeSafetyTarget = null;
 
 function setFeedback(text, isError = false) {
     const el = document.getElementById('circle-feedback');
@@ -19,6 +20,24 @@ function scrollToBottom() {
 function shortId(id) {
     if (!id) return '—';
     return id.length > 10 ? id.slice(0, 10) + '…' : id;
+}
+
+function showQrBox(title, uri, qrDataUri) {
+    const box = document.getElementById('invite-box');
+    const titleEl = document.getElementById('invite-box-title');
+    const out = document.getElementById('invite-uri-output');
+    const img = document.getElementById('invite-qr-img');
+    if (!box || !out) return;
+
+    titleEl.textContent = title;
+    out.value = uri;
+    if (qrDataUri && img) {
+        img.src = qrDataUri;
+        img.classList.remove('hidden');
+    } else if (img) {
+        img.classList.add('hidden');
+    }
+    box.classList.remove('hidden');
 }
 
 function renderCircles() {
@@ -74,19 +93,94 @@ function renderMembersPanel(circle) {
         const info = document.createElement('div');
         info.className = 'member-info';
         const vouchedText = m.vouched_by === m.peer_id ? 'founder' : `vouched by ${shortId(m.vouched_by)}`;
-        info.textContent = `${m.display_name} [${m.role}] · ${m.status} · joined E${m.joined_epoch} · ${vouchedText}`;
+        const verTag = m.verified ? ' · ✓ VERIFIED' : '';
+        info.textContent = `${m.display_name} [${m.role}] · ${m.status} · E${m.joined_epoch} · ${vouchedText}${verTag}`;
         row.appendChild(info);
 
-        if (m.status === 'active' && m.role !== 'steward') {
-            const evictBtn = document.createElement('button');
-            evictBtn.type = 'button';
-            evictBtn.className = 'evict-btn';
-            evictBtn.textContent = 'Evict';
-            evictBtn.addEventListener('click', () => evictMember(circle.circle_id, m.peer_id));
-            row.appendChild(evictBtn);
+        if (m.status === 'active') {
+            const actions = document.createElement('div');
+            actions.className = 'member-actions';
+
+            const safetyBtn = document.createElement('button');
+            safetyBtn.type = 'button';
+            safetyBtn.className = 'mini-btn';
+            safetyBtn.textContent = m.verified ? 'Verified' : 'Safety #';
+            safetyBtn.addEventListener('click', () => openSafetyNumber(circle.circle_id, m));
+            actions.appendChild(safetyBtn);
+
+            const introBtn = document.createElement('button');
+            introBtn.type = 'button';
+            introBtn.className = 'mini-btn';
+            introBtn.textContent = 'Bridge Intro';
+            introBtn.addEventListener('click', () => issueBridgeIntro(circle.circle_id, m));
+            actions.appendChild(introBtn);
+
+            if (m.role !== 'steward') {
+                const evictBtn = document.createElement('button');
+                evictBtn.type = 'button';
+                evictBtn.className = 'evict-btn';
+                evictBtn.textContent = 'Evict';
+                evictBtn.addEventListener('click', () => evictMember(circle.circle_id, m.peer_id));
+                actions.appendChild(evictBtn);
+            }
+
+            row.appendChild(actions);
         }
 
         panel.appendChild(row);
+    }
+}
+
+async function openSafetyNumber(circleId, member) {
+    try {
+        const res = await fetch(
+            `/circles/${encodeURIComponent(circleId)}/members/${encodeURIComponent(member.peer_id)}/safety-number`
+        );
+        if (!res.ok) {
+            setFeedback(await res.text(), true);
+            return;
+        }
+        const data = await res.json();
+        activeSafetyTarget = { circleId, peerId: member.peer_id, verified: data.verified };
+
+        document.getElementById('safety-box-title').textContent =
+            `SAFETY NUMBER WITH ${member.display_name.toUpperCase()} (${data.verified ? 'VERIFIED' : 'UNVERIFIED'})`;
+        document.getElementById('safety-number-output').textContent = data.safety_number;
+        document.getElementById('safety-qr-img').src = data.qr_svg_data_uri;
+        document.getElementById('toggle-verified-btn').textContent = data.verified
+            ? 'Unmark Verified'
+            : 'Mark Verified';
+        document.getElementById('safety-box').classList.remove('hidden');
+    } catch (e) {
+        setFeedback(`Failed to compute safety number: ${e}`, true);
+    }
+}
+
+async function issueBridgeIntro(circleId, member) {
+    try {
+        const res = await fetch('/bridges/introduction', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                source_circle_id: circleId,
+                introduced_peer_id: member.peer_id,
+                note: `Trusted member from Circle`,
+                ttl_secs: 86400 * 7,
+            }),
+        });
+        if (!res.ok) {
+            setFeedback(await res.text(), true);
+            return;
+        }
+        const data = await res.json();
+        showQrBox(
+            `CROSS-CIRCLE VOUCHED INTRODUCTION FOR ${member.display_name.toUpperCase()}:`,
+            data.intro_uri,
+            data.qr_svg_data_uri
+        );
+        setFeedback(`Issued signed Bridge Introduction for ${member.display_name}.`);
+    } catch (e) {
+        setFeedback(`Failed to issue introduction: ${e}`, true);
     }
 }
 
@@ -106,7 +200,7 @@ function renderMessages(messages) {
         sys.textContent = 'CIRCLE';
         const txt = document.createElement('span');
         txt.className = 'text';
-        txt.textContent = 'No messages in this Circle yet. Messages are encrypted with hybrid PQ MLS.';
+        txt.textContent = 'No messages in this Circle yet. Messages are encrypted with hybrid PQ MLS and synced on a steady cover-traffic cadence.';
         empty.appendChild(sys);
         empty.appendChild(txt);
         feed.appendChild(empty);
@@ -251,7 +345,7 @@ function updateActiveCircleHeader(circle) {
     if (lanternsBtn) lanternsBtn.disabled = false;
     membersBtn.disabled = false;
     msgInput.disabled = false;
-    msgInput.placeholder = `Message #${circle.name} (hybrid PQ encrypted)...`;
+    msgInput.placeholder = `Message #${circle.name} (hybrid PQ encrypted, batched sync)...`;
     sendBtn.disabled = false;
 }
 
@@ -295,23 +389,20 @@ async function evictMember(circleId, peerId) {
     }
 }
 
-document.addEventListener('htmx:afterRequest', function (evt) {
-    const elt = evt.detail.elt;
-    if (elt && elt.id === 'connect-form') {
-        elt.reset();
-    }
-});
-
 document.addEventListener('DOMContentLoaded', () => {
     const createForm = document.getElementById('create-circle-form');
     const joinForm = document.getElementById('join-circle-form');
+    const verifyIntroForm = document.getElementById('verify-intro-form');
     const chatForm = document.getElementById('circle-chat-form');
     const issueInviteBtn = document.getElementById('issue-invite-btn');
     const toggleLanternsBtn = document.getElementById('toggle-lanterns-btn');
     const toggleMembersBtn = document.getElementById('toggle-members-btn');
     const copyInviteBtn = document.getElementById('copy-invite-btn');
     const closeInviteBtn = document.getElementById('close-invite-btn');
+    const closeSafetyBtn = document.getElementById('close-safety-btn');
+    const toggleVerifiedBtn = document.getElementById('toggle-verified-btn');
     const inviteBox = document.getElementById('invite-box');
+    const safetyBox = document.getElementById('safety-box');
     const inviteOutput = document.getElementById('invite-uri-output');
     const lanternsPanel = document.getElementById('lanterns-panel');
     const attachLanternForm = document.getElementById('attach-lantern-form');
@@ -378,6 +469,29 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    if (verifyIntroForm) {
+        verifyIntroForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const input = document.getElementById('verify-intro-uri');
+            const out = document.getElementById('verify-intro-result');
+            const uri = input.value.trim();
+            if (!uri) return;
+            const res = await fetch('/bridges/verify-introduction', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ intro_uri: uri }),
+            });
+            if (!res.ok) {
+                out.textContent = await res.text();
+                out.className = 'feedback feedback-error';
+                return;
+            }
+            const intro = await res.json();
+            out.textContent = `✓ VALID VOUCH: ${intro.introduced_display_name} (${shortId(intro.introduced_peer_id)}) from "${intro.source_circle_label}" — vouched by ${shortId(intro.vouched_by_peer_id)}`;
+            out.className = 'feedback feedback-ok';
+        });
+    }
+
     if (issueInviteBtn) {
         issueInviteBtn.addEventListener('click', async () => {
             if (!activeCircleId) return;
@@ -391,9 +505,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 return;
             }
             const data = await res.json();
-            inviteOutput.value = data.invite_uri;
-            inviteBox.classList.remove('hidden');
-            setFeedback('Issued single-use MemberVouch invite (valid 24h).');
+            showQrBox(
+                'SINGLE-USE MEMBERVOUCH INVITE (INCLUDES TOR CLIENT AUTH):',
+                data.invite_uri,
+                data.qr_svg_data_uri
+            );
+            setFeedback('Issued single-use MemberVouch invite + QR code (valid 24h).');
         });
     }
 
@@ -401,13 +518,40 @@ document.addEventListener('DOMContentLoaded', () => {
         copyInviteBtn.addEventListener('click', async () => {
             if (inviteOutput && inviteOutput.value) {
                 await navigator.clipboard.writeText(inviteOutput.value);
-                setFeedback('Invite URI copied to clipboard.');
+                setFeedback('URI copied to clipboard.');
             }
         });
     }
 
     if (closeInviteBtn) {
         closeInviteBtn.addEventListener('click', () => inviteBox.classList.add('hidden'));
+    }
+
+    if (closeSafetyBtn && safetyBox) {
+        closeSafetyBtn.addEventListener('click', () => safetyBox.classList.add('hidden'));
+    }
+
+    if (toggleVerifiedBtn) {
+        toggleVerifiedBtn.addEventListener('click', async () => {
+            if (!activeSafetyTarget) return;
+            const nextState = !activeSafetyTarget.verified;
+            const res = await fetch(
+                `/circles/${encodeURIComponent(activeSafetyTarget.circleId)}/members/${encodeURIComponent(activeSafetyTarget.peerId)}/verify`,
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ verified: nextState }),
+                }
+            );
+            if (!res.ok) {
+                setFeedback(await res.text(), true);
+                return;
+            }
+            activeSafetyTarget.verified = nextState;
+            toggleVerifiedBtn.textContent = nextState ? 'Unmark Verified' : 'Mark Verified';
+            setFeedback(nextState ? 'Member marked cryptographically verified.' : 'Verification cleared.');
+            await refreshCircles();
+        });
     }
 
     if (toggleLanternsBtn && lanternsPanel) {
@@ -467,22 +611,6 @@ document.addEventListener('DOMContentLoaded', () => {
             msgInput.value = '';
             if (shareableInput) shareableInput.checked = false;
             await refreshActiveMessages();
-        });
-    }
-
-    // Lightbox logic
-    const lightbox = document.getElementById('lightbox');
-    const lightboxImg = document.getElementById('lightbox-img');
-    if (lightbox && lightboxImg) {
-        document.body.addEventListener('click', (e) => {
-            if (e.target.tagName === 'IMG' && e.target.closest('.message')) {
-                lightboxImg.src = e.target.src;
-                lightbox.style.display = 'flex';
-            }
-        });
-        lightbox.addEventListener('click', () => {
-            lightbox.style.display = 'none';
-            lightboxImg.src = '';
         });
     }
 
