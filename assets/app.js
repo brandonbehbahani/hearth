@@ -209,7 +209,7 @@ function renderMessages(messages) {
 
     for (const msg of messages) {
         const row = document.createElement('div');
-        row.className = 'message';
+        row.className = msg.content.startsWith('[BRIDGE') ? 'message is-bridged' : 'message';
 
         const user = document.createElement('span');
         user.className = 'user';
@@ -412,6 +412,29 @@ document.addEventListener('DOMContentLoaded', () => {
     const savedName = localStorage.getItem('hearth_display_name');
     if (savedName && authorInput) {
         authorInput.value = savedName;
+    }
+
+    // Greenhouse Signal Glitchcore intensity toggle (defaults to MAX corrupted)
+    const glitchModes = [
+        { key: 'corrupted', label: 'GLITCH: MAX' },
+        { key: 'balanced', label: 'GLITCH: MID' },
+        { key: 'calm', label: 'GLITCH: CALM' },
+    ];
+    const glitchBtn = document.getElementById('glitch-mode-btn');
+    const savedGlitch = localStorage.getItem('hearth_glitch_mode') || 'corrupted';
+    let glitchIdx = Math.max(0, glitchModes.findIndex((m) => m.key === savedGlitch));
+    const applyGlitchMode = () => {
+        const mode = glitchModes[glitchIdx];
+        document.body.setAttribute('data-glitch', mode.key);
+        localStorage.setItem('hearth_glitch_mode', mode.key);
+        if (glitchBtn) glitchBtn.textContent = mode.label;
+    };
+    applyGlitchMode();
+    if (glitchBtn) {
+        glitchBtn.addEventListener('click', () => {
+            glitchIdx = (glitchIdx + 1) % glitchModes.length;
+            applyGlitchMode();
+        });
     }
 
     if (createForm) {

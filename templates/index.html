@@ -4,41 +4,54 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="htmx-config" content='{"allowEval":false,"selfRequestsOnly":true}'>
     <title>HEARTH</title>
     <script src="/assets/app.js" defer></script>
     <link rel="stylesheet" href="/assets/style.css">
 </head>
 
-<body>
+<body data-glitch="corrupted">
     <header>
         <div class="header-left">
-            <h1>Hearth</h1>
+            <div class="brand-lockup">
+                <svg class="brand-mark" width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <polygon points="12,1.5 21,6.75 21,17.25 12,22.5 3,17.25 3,6.75" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M12 5.5C8.8 8.8 7.8 12.6 12 18C16.2 12.6 15.2 8.8 12 5.5Z" fill="#4ef2a1" />
+                    <line x1="5" y1="12" x2="19" y2="12" stroke="#2cf6ff" stroke-width="1.2" stroke-dasharray="2 2" />
+                    <line x1="7" y1="14.5" x2="17" y2="14.5" stroke="#ff3d81" stroke-width="0.9" stroke-dasharray="3 2" />
+                </svg>
+                <h1 class="hearth-wordmark" data-text="HEARTH">HEARTH</h1>
+            </div>
             <div class="security-badges">
-                <span class="badge badge-ok" title="Hybrid Post-Quantum MLS Ciphersuite">{{ ciphersuite }}</span>
+                <span class="badge badge-leaf" title="Hybrid Post-Quantum MLS Ciphersuite">
+                    <span class="pulse-dot" aria-hidden="true"></span>
+                    {{ ciphersuite }}
+                </span>
                 {% if vault_encrypted %}
-                <span class="badge badge-ok" title="Argon2id + ChaCha20-Poly1305 encryption at rest (keys + chat.db)">VAULT: SEALED</span>
+                <span class="badge badge-solar" title="Argon2id + ChaCha20-Poly1305 encryption at rest (keys + chat.db)">VAULT: SEALED</span>
                 {% else %}
                 <span class="badge badge-warn" title="Set HEARTH_PASSPHRASE to encrypt keys &amp; chat.db on disk">VAULT: UNLOCKED</span>
                 {% endif %}
                 {% if restricted_discovery %}
-                <span class="badge badge-ok" title="Tor v3 Client Authorization active">TOR: DARK</span>
+                <span class="badge badge-cyan" title="Tor v3 Client Authorization active">TOR: DARK</span>
                 {% else %}
                 <span class="badge badge-warn" title="Restricted Discovery disabled">TOR: OPEN</span>
                 {% endif %}
                 {% if cover_traffic %}
-                <span class="badge badge-ok" title="Pure batched fixed-interval sync with 1 KiB idle cover traffic">COVER: ON</span>
+                <span class="badge badge-magenta" title="Pure batched fixed-interval sync with 1 KiB idle cover traffic">COVER: ON</span>
                 {% else %}
                 <span class="badge badge-warn" title="Cover traffic disabled">COVER: OFF</span>
                 {% endif %}
                 {% if lan_enabled %}
-                <span class="badge badge-ok" title="Blinded MLS-tag LAN off-grid sync active">LAN: ON</span>
+                <span class="badge badge-leaf" title="Blinded MLS-tag LAN off-grid sync active">LAN: ON</span>
                 {% else %}
                 <span class="badge" title="Set HEARTH_LAN_SYNC=1 for local off-grid LAN sync">LAN: OFF</span>
                 {% endif %}
             </div>
         </div>
-        <div id="status" title="Peer ID: {{ peer_id_short }}">{{ onion_address }}</div>
+        <div class="header-right">
+            <button id="glitch-mode-btn" type="button" class="action-btn glitch-toggle" title="Cycle glitchcore intensity">GLITCH: MAX</button>
+            <div id="status" title="Peer ID: {{ peer_id_short }}">{{ onion_address }}</div>
+        </div>
     </header>
 
     <main>
@@ -101,7 +114,7 @@
                     <span id="active-circle-meta" class="muted">Hybrid PQ MLS · MemberVouch · Join-Epoch Forward Secrecy</span>
                 </div>
                 <div class="circle-bar-actions">
-                    <button id="issue-invite-btn" type="button" class="action-btn" disabled>Issue Vouch Invite</button>
+                    <button id="issue-invite-btn" type="button" class="action-btn action-solar" disabled>Issue Vouch Invite</button>
                     <button id="toggle-lanterns-btn" type="button" class="action-btn" disabled>Lanterns</button>
                     <button id="toggle-members-btn" type="button" class="action-btn" disabled>Members</button>
                 </div>
@@ -122,7 +135,7 @@
             <div id="safety-box" class="invite-box hidden">
                 <div class="invite-box-row">
                     <span id="safety-box-title">SAFETY NUMBER VERIFICATION</span>
-                    <button id="toggle-verified-btn" type="button" class="action-btn">Mark Verified</button>
+                    <button id="toggle-verified-btn" type="button" class="action-btn action-solar">Mark Verified</button>
                     <button id="close-safety-btn" type="button" class="action-btn">Close</button>
                 </div>
                 <div class="invite-qr-layout">
@@ -139,7 +152,7 @@
                 <div id="lantern-list"></div>
                 <form id="attach-lantern-form" class="inline-form">
                     <input id="lantern-onion-input" type="text" placeholder="Lantern .onion address (56 base32 + .onion)" required>
-                    <button type="submit" class="action-btn">Attach Lantern</button>
+                    <button type="submit" class="action-btn action-solar">Attach Lantern</button>
                 </form>
             </div>
 
