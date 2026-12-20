@@ -72,6 +72,174 @@ body[data-theme="day"] {
     z-index: 0;
     pointer-events: none;
     display: block;
+    /* Vintage CRT electron-beam softness + subtle analog color bleed */
+    filter: blur(0.65px) contrast(1.08) saturate(0.90) brightness(0.97);
+    transform: scale(1.014);
+    transform-origin: center center;
+}
+
+body[data-theme="day"] #hearth-flyover {
+    filter: blur(0.6px) contrast(1.06) saturate(0.88) brightness(0.96) sepia(0.05);
+}
+
+/* When GPU WebGL2 HD-2D engine is active, its post-processing shader handles DoF + curved-glass CRT directly */
+body.gl-active #hearth-flyover {
+    filter: none;
+    transform: none;
+}
+
+body.gl-active #hearth-crt-screen {
+    display: none;
+}
+
+/* Vintage CRT monitor glass, RGB aperture grille, scanlines, vignette & refresh hum bar
+   Sits strictly over the background flyover (z-index: 1) and behind the crisp foreground UI (z-index: 10) */
+#hearth-crt-screen {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    z-index: 1;
+    pointer-events: none;
+    overflow: hidden;
+    background-image:
+        /* 1. Curved glass overhead specular sheen + subtle phosphor green-amber cast */
+        linear-gradient(
+            138deg,
+            rgba(210, 245, 228, 0.11) 0%,
+            rgba(180, 230, 210, 0.04) 18%,
+            rgba(0, 0, 0, 0) 42%,
+            rgba(0, 0, 0, 0) 76%,
+            rgba(120, 200, 175, 0.05) 100%
+        ),
+        /* 2. Curved CRT tube corner falloff & elliptical glass darkening */
+        radial-gradient(
+            ellipse 76% 72% at 50% 50%,
+            rgba(0, 0, 0, 0) 46%,
+            rgba(2, 10, 7, 0.24) 76%,
+            rgba(0, 4, 3, 0.64) 100%
+        ),
+        /* 3. Crisp horizontal CRT scanlines (3px pitch) */
+        repeating-linear-gradient(
+            0deg,
+            rgba(255, 255, 255, 0.025) 0px,
+            rgba(255, 255, 255, 0.025) 1px,
+            rgba(0, 0, 0, 0.30) 2px,
+            rgba(0, 0, 0, 0.30) 3px
+        ),
+        /* 4. Sony Trinitron / PVM vertical RGB phosphor aperture grille triads (3px pitch) */
+        repeating-linear-gradient(
+            90deg,
+            rgba(255, 48, 48, 0.065) 0px,
+            rgba(255, 48, 48, 0.065) 1px,
+            rgba(52, 255, 98, 0.065) 1px,
+            rgba(52, 255, 98, 0.065) 2px,
+            rgba(58, 152, 255, 0.065) 2px,
+            rgba(58, 152, 255, 0.065) 3px
+        );
+    box-shadow:
+        inset 0 0 95px rgba(0, 0, 0, 0.66),
+        inset 0 0 26px rgba(0, 0, 0, 0.80),
+        inset 2px 0 18px rgba(255, 61, 129, 0.09),
+        inset -2px 0 18px rgba(44, 246, 255, 0.09);
+    animation: crtPhosphorFlicker 5.2s steps(2, end) infinite;
+}
+
+body[data-theme="day"] #hearth-crt-screen {
+    background-image:
+        linear-gradient(
+            138deg,
+            rgba(255, 252, 240, 0.16) 0%,
+            rgba(250, 244, 224, 0.05) 20%,
+            rgba(0, 0, 0, 0) 44%,
+            rgba(0, 0, 0, 0) 78%,
+            rgba(220, 235, 220, 0.06) 100%
+        ),
+        radial-gradient(
+            ellipse 78% 74% at 50% 50%,
+            rgba(0, 0, 0, 0) 48%,
+            rgba(18, 26, 20, 0.16) 78%,
+            rgba(8, 14, 10, 0.48) 100%
+        ),
+        repeating-linear-gradient(
+            0deg,
+            rgba(255, 255, 255, 0.03) 0px,
+            rgba(255, 255, 255, 0.03) 1px,
+            rgba(10, 18, 13, 0.21) 2px,
+            rgba(10, 18, 13, 0.21) 3px
+        ),
+        repeating-linear-gradient(
+            90deg,
+            rgba(240, 52, 52, 0.05) 0px,
+            rgba(240, 52, 52, 0.05) 1px,
+            rgba(46, 220, 88, 0.05) 1px,
+            rgba(46, 220, 88, 0.05) 2px,
+            rgba(48, 138, 240, 0.05) 2px,
+            rgba(48, 138, 240, 0.05) 3px
+        );
+    box-shadow:
+        inset 0 0 82px rgba(12, 18, 14, 0.42),
+        inset 0 0 22px rgba(8, 14, 10, 0.54),
+        inset 2px 0 16px rgba(217, 20, 99, 0.07),
+        inset -2px 0 16px rgba(0, 139, 153, 0.08);
+}
+
+/* Slow rolling 60Hz CRT vertical refresh hum bar */
+#hearth-crt-screen::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 110px;
+    top: -120px;
+    background: linear-gradient(
+        180deg,
+        rgba(190, 255, 225, 0) 0%,
+        rgba(190, 255, 225, 0.055) 45%,
+        rgba(235, 255, 245, 0.085) 50%,
+        rgba(190, 255, 225, 0.04) 58%,
+        rgba(190, 255, 225, 0) 100%
+    );
+    animation: crtRefreshSweep 7.6s linear infinite;
+}
+
+body[data-theme="day"] #hearth-crt-screen::before {
+    background: linear-gradient(
+        180deg,
+        rgba(255, 252, 240, 0) 0%,
+        rgba(255, 252, 240, 0.07) 46%,
+        rgba(255, 255, 250, 0.11) 50%,
+        rgba(255, 252, 240, 0.05) 58%,
+        rgba(255, 252, 240, 0) 100%
+    );
+}
+
+/* Subtle curved glass tube edge lip */
+#hearth-crt-screen::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 18px;
+    box-shadow:
+        0 0 0 24px rgba(2, 6, 4, 0.62),
+        inset 0 0 2px rgba(170, 235, 205, 0.16);
+}
+
+body[data-theme="day"] #hearth-crt-screen::after {
+    box-shadow:
+        0 0 0 24px rgba(16, 22, 18, 0.36),
+        inset 0 0 2px rgba(255, 252, 240, 0.24);
+}
+
+@keyframes crtRefreshSweep {
+    0% { transform: translateY(0); }
+    100% { transform: translateY(calc(100vh + 240px)); }
+}
+
+@keyframes crtPhosphorFlicker {
+    0%, 93%, 100% { opacity: 0.98; }
+    95% { opacity: 0.94; }
+    97% { opacity: 1; }
 }
 
 body[data-glitch="balanced"] {
@@ -108,7 +276,7 @@ body {
     position: relative;
 }
 
-/* CRT scanline & subtle glitch tear overlay */
+/* CRT scanline & subtle glitch tear overlay (3px pitch matches #hearth-crt-screen for zero moire) */
 body::after {
     content: "";
     pointer-events: none;
@@ -118,11 +286,11 @@ body::after {
     background: repeating-linear-gradient(
         0deg,
         transparent 0px,
-        transparent 2px,
-        var(--scanline-color) 3px,
-        transparent 4px
+        transparent 1px,
+        var(--scanline-color) 2px,
+        transparent 3px
     );
-    opacity: var(--glitch-scan-opacity);
+    opacity: calc(var(--glitch-scan-opacity) * 0.45);
 }
 
 /* Intermittent corrupted signal tear bar sweeping across viewport */
@@ -958,6 +1126,8 @@ footer {
 /* Accessibility: honor OS reduced-motion preference */
 @media (prefers-reduced-motion: reduce) {
     body::before,
+    #hearth-crt-screen,
+    #hearth-crt-screen::before,
     .brand-mark,
     .hearth-wordmark::before,
     .hearth-wordmark::after,

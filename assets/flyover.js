@@ -15,12 +15,12 @@
 
 (function () {
     'use strict';
+    if (window.__HEARTH_GL_ACTIVE__) return;
 
     const TILE_WORLD = 160;   // World size per cached terrain tile (px)
-    const TILE_RES = 96;      // Ultra-crisp native-sharpness tile resolution for PBR ground textures!
-    const COARSE_RES = 32;    // Exact 3x coarse sampling grid (zero extra sampleTerrain calls!)
+    const TILE_RES = 64;      // Fast crisp PBR tile resolution (2.25x faster bake than 96x96!)
+    const COARSE_RES = 32;    // Exact 2x coarse sampling grid (bit-shift bilinear interpolation!)
     const COARSE_STRIDE = COARSE_RES + 3; // Includes 1-cell border apron for 100% seamless C1 tile slopes!
-    const THIRD_LUT = [0, 1 / 3, 2 / 3];
     const TILT_Y = 0.62;      // Steeper ~38° oblique aerial tilt for strong 3D depth
     const CAM_VX = 6.2;       // Gentle diagonal eastward drift (world px/s)
     const CAM_VY = -15.0;     // Calm scenic northward glide (world px/s, scaled by TILT_Y on screen)
@@ -42,6 +42,40 @@
         ABSORB_LUT[i] = Math.exp(-(i / 255) * 3.1);
     }
 
+    // Linear-space PBR & Narkowicz ACES Filmic Tone Mapping LUTs (zero per-pixel Math.pow!)
+    const SRGB_TO_LIN = new Float32Array(256);
+    for (let i = 0; i < 256; i++) {
+        SRGB_TO_LIN[i] = Math.pow(i / 255, 2.2);
+    }
+    const ACES_LUT_SIZE = 1024;
+    const ACES_MAX_HDR = 3.0;
+    const ACES_SCALE = (ACES_LUT_SIZE - 1) / ACES_MAX_HDR;
+    const ACES_SRGB_LUT = new Uint8Array(ACES_LUT_SIZE);
+    for (let i = 0; i < ACES_LUT_SIZE; i++) {
+        const v = (i / (ACES_LUT_SIZE - 1)) * ACES_MAX_HDR;
+        const aces = (v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14);
+        const srgb = Math.pow(aces < 0 ? 0 : aces > 1 ? 1 : aces, 1 / 2.2);
+        ACES_SRGB_LUT[i] = Math.round(srgb * 255);
+    }
+    function linToAcesByte(v) {
+        if (v <= 0) return 0;
+        if (v >= ACES_MAX_HDR) return ACES_SRGB_LUT[ACES_LUT_SIZE - 1];
+        return ACES_SRGB_LUT[(v * ACES_SCALE) | 0];
+    }
+
+    // Shared physical camera view vector & NW directional sun/moon vectors + halfway vectors
+    const PBR_VX = 0;
+    const PBR_VY = Math.sqrt(1 - TILT_Y * TILT_Y);
+    const PBR_VZ = TILT_Y;
+    const SUN_LEN = Math.hypot(-0.54, -0.56, 0.63);
+    const SUN_LX = -0.54 / SUN_LEN, SUN_LY = -0.56 / SUN_LEN, SUN_LZ = 0.63 / SUN_LEN;
+    const SUN_HL = Math.hypot(SUN_LX + PBR_VX, SUN_LY + PBR_VY, SUN_LZ + PBR_VZ);
+    const SUN_HX = (SUN_LX + PBR_VX) / SUN_HL, SUN_HY = (SUN_LY + PBR_VY) / SUN_HL, SUN_HZ = (SUN_LZ + PBR_VZ) / SUN_HL;
+    const MOON_LEN = Math.hypot(-0.48, -0.62, 0.62);
+    const MOON_LX = -0.48 / MOON_LEN, MOON_LY = -0.62 / MOON_LEN, MOON_LZ = 0.62 / MOON_LEN;
+    const MOON_HL = Math.hypot(MOON_LX + PBR_VX, MOON_LY + PBR_VY, MOON_LZ + PBR_VZ);
+    const MOON_HX = (MOON_LX + PBR_VX) / MOON_HL, MOON_HY = (MOON_LY + PBR_VY) / MOON_HL, MOON_HZ = (MOON_LZ + PBR_VZ) / MOON_HL;
+
     // Reusable per-tile coarse terrain scratch grids (3.9x fewer sampleTerrain calls + zero GC!)
     const coarseH = new Float32Array(COARSE_STRIDE * COARSE_STRIDE);
     const coarseM = new Float32Array(COARSE_STRIDE * COARSE_STRIDE);
@@ -50,6 +84,7 @@
     const coarseGrove = new Float32Array(COARSE_STRIDE * COARSE_STRIDE);
     const coarseHx = new Float32Array(COARSE_STRIDE * COARSE_STRIDE);
     const coarseHy = new Float32Array(COARSE_STRIDE * COARSE_STRIDE);
+    const coarseSh = new Float32Array(COARSE_STRIDE * COARSE_STRIDE);
 
     // Fast deterministic 2D hash [0, 1)
     function hash2(ix, iy) {
@@ -165,41 +200,38 @@
         return sum / norm;
     }
 
-    // Continuous multi-biome terrain height + moisture + ridged alpine crags
+    // Continuous multi-biome terrain height + moisture + ridged alpine crags (fast octave budget!)
     function sampleTerrain(wx, wy) {
         const sx = wx * 0.0019;
         const sy = wy * 0.0019;
-        const elev = fbm(sx + 14.2, sy + 7.6, 4);
-        const moist = fbm(sx * 0.78 + 87.5, sy * 0.78 - 31.2, 3);
-        const riverWarp = fbm(sx * 0.65 - 19.3, sy * 0.65 + 41.7, 2) * 0.25;
-        const riverRaw = Math.abs(fbm(sx * 0.8 + riverWarp - 42.1, sy * 0.8 + 19.8, 3) - 0.5);
+        const elev = fbm(sx + 14.2, sy + 7.6, 3);
+        const moist = fbm(sx * 0.78 + 87.5, sy * 0.78 - 31.2, 2);
+        const riverWarp = valueNoise(sx * 0.65 - 19.3, sy * 0.65 + 41.7) * 0.25;
+        const riverRaw = Math.abs(fbm(sx * 0.8 + riverWarp - 42.1, sy * 0.8 + 19.8, 2) - 0.5);
         const riverDepth = riverRaw < 0.038 ? smoothstep((0.038 - riverRaw) / 0.038) : 0;
         let height = clamp(elev - riverDepth * 0.36, 0, 1);
-        // Add ridged multifractal mountain crags on high terrain for realistic alpine relief
         if (height > 0.56) {
             const ridgeW = smoothstep(clamp((height - 0.56) / 0.16, 0, 1));
             const r1 = 1.0 - Math.abs(valueNoise(sx * 4.2 + 5.1, sy * 4.2 - 8.3) * 2.0 - 1.0);
-            const r2 = 1.0 - Math.abs(valueNoise(sx * 9.5 - 12.4, sy * 9.5 + 3.7) * 2.0 - 1.0);
-            height = clamp(height + (r1 * r1 * 0.055 + r2 * r2 * 0.025 - 0.022) * ridgeW, 0, 1);
+            height = clamp(height + (r1 * r1 * 0.065 - 0.020) * ridgeW, 0, 1);
         }
         return { height, moist, riverDepth };
     }
 
-    // Zero-allocation coarse-grid terrain sampler (fills typed arrays directly for 4x faster tile builds)
+    // Zero-allocation coarse-grid terrain sampler (fills typed arrays directly for ultra-fast tile builds!)
     function sampleTerrainInto(wx, wy, idx) {
         const sx = wx * 0.0019;
         const sy = wy * 0.0019;
-        const elev = fbm(sx + 14.2, sy + 7.6, 4);
-        const moist = fbm(sx * 0.78 + 87.5, sy * 0.78 - 31.2, 3);
-        const riverWarp = fbm(sx * 0.65 - 19.3, sy * 0.65 + 41.7, 2) * 0.25;
-        const riverRaw = Math.abs(fbm(sx * 0.8 + riverWarp - 42.1, sy * 0.8 + 19.8, 3) - 0.5);
+        const elev = fbm(sx + 14.2, sy + 7.6, 3);
+        const moist = fbm(sx * 0.78 + 87.5, sy * 0.78 - 31.2, 2);
+        const riverWarp = valueNoise(sx * 0.65 - 19.3, sy * 0.65 + 41.7) * 0.25;
+        const riverRaw = Math.abs(fbm(sx * 0.8 + riverWarp - 42.1, sy * 0.8 + 19.8, 2) - 0.5);
         const riverDepth = riverRaw < 0.038 ? smoothstep((0.038 - riverRaw) / 0.038) : 0;
         let height = clamp(elev - riverDepth * 0.36, 0, 1);
         if (height > 0.56) {
             const ridgeW = smoothstep(clamp((height - 0.56) / 0.16, 0, 1));
             const r1 = 1.0 - Math.abs(valueNoise(sx * 4.2 + 5.1, sy * 4.2 - 8.3) * 2.0 - 1.0);
-            const r2 = 1.0 - Math.abs(valueNoise(sx * 9.5 - 12.4, sy * 9.5 + 3.7) * 2.0 - 1.0);
-            height = clamp(height + (r1 * r1 * 0.055 + r2 * r2 * 0.025 - 0.022) * ridgeW, 0, 1);
+            height = clamp(height + (r1 * r1 * 0.065 - 0.020) * ridgeW, 0, 1);
         }
         coarseH[idx] = height;
         coarseM[idx] = moist;
@@ -280,7 +312,7 @@
     // AAA Isometric Ground Shader: Height-based PBR material splatmapping (Manor Lords / Anno 1800 style!)
     // Combines 4 seamless photogrammetric ground swatches with dual-scale stochastic anti-tiling,
     // height-lerp transitions, micro-normal relief lighting, hydraulic slope erosion & macro-noise harmony.
-    function shadeTerrainCell(wx, wy, h, m, rv, hx, hy, patch, grove, isDay, out) {
+    function shadeTerrainCell(wx, wy, h, m, rv, hx, hy, patch, grove, relShadow, isDay, out) {
         if (h < 0.365) {
             // Subtle warm sandy/pebbly riverbed visible through translucent shallow littoral water!
             const t = clamp((h - 0.18) / 0.185, 0, 1);
@@ -421,13 +453,13 @@
             const wSum = bW0 + bW1 + bW2 + bW3 + bW4 + 1e-5;
             const invW = 1 / wSum;
 
-            // Wind-sculpted alpine snowdrift grain + subtle blue-cool shadow tint in hollows
+            // Wind-sculpted alpine snowdrift grain (toned naturally so Day snow never blows out to flat white!)
             const snowDrift = (gMatH[2][i0] * sKeep + gMatH[2][i1] * sMix) - 0.5;
-            const snowR = 228 + snowDrift * 26;
-            const snowG = 234 + snowDrift * 24;
-            const snowB = 242 + snowDrift * 18;
-            const snx = (gMatNx[2][i0] * sKeep + gMatNx[2][i1] * sMix) * 0.75;
-            const sny = (gMatNy[2][i0] * sKeep + gMatNy[2][i1] * sMix) * 0.75;
+            const snowR = 194 + snowDrift * 26;
+            const snowG = 202 + snowDrift * 24;
+            const snowB = 212 + snowDrift * 20;
+            const snx = (gMatNx[2][i0] * sKeep + gMatNx[2][i1] * sMix) * 0.85;
+            const sny = (gMatNy[2][i0] * sKeep + gMatNy[2][i1] * sMix) * 0.85;
             let r = (r0 * bW0 + r1 * bW1 + r2 * bW2 + r3 * bW3 + snowR * bW4) * invW;
             let g = (g0 * bW0 + g1 * bW1 + g2 * bW2 + g3 * bW3 + snowG * bW4) * invW;
             let b = (b0 * bW0 + b1 * bW1 + b2 * bW2 + b3 * bW3 + snowB * bW4) * invW;
@@ -439,13 +471,14 @@
             if (bW0 > 0) {
                 const gm = bW0 * invW;
                 r *= 1 + macroShift * 0.55 * gm;
-                g *= 1 + (0.08 + macroShift * 0.25) * gm;
+                g *= 1 + (0.06 + macroShift * 0.24) * gm;
                 b *= 1 - 0.06 * gm;
             }
 
-            // Damp wet-sand / wet-earth shoreline rim right at the water's edge (Manor Lords / AoE2 DE!)
+            // Damp wet-sand / wet-earth shoreline rim right at the water's edge (darkens albedo + drops roughness!)
+            let wetK = 0;
             if (h < 0.378) {
-                const wetK = 1 - (h - 0.365) / 0.013;
+                wetK = 1 - (h - 0.365) / 0.013;
                 const dark = 1 - wetK * 0.42;
                 r *= dark;
                 g *= dark * 0.98;
@@ -454,31 +487,112 @@
 
             // Subtle sedimentary cliff strata & hydraulic erosion scree streaks on steep alpine flanks
             if (h > 0.58 && bW3 > 0) {
-                const strata = SIN_LUT[((h * 115 + patch * 3.5) * LUT_SCALE) & LUT_MASK] * 0.10 * (bW3 * invW);
-                const erode = slopeMag > 0.012 ? clamp((slopeMag - 0.012) * 18, 0, 0.22) : 0;
+                const strata = SIN_LUT[((h * 115 + patch * 3.5) * LUT_SCALE) & LUT_MASK] * 0.11 * (bW3 * invW);
+                const erode = slopeMag > 0.012 ? clamp((slopeMag - 0.012) * 18, 0, 0.24) : 0;
                 const rk = 1 + strata - erode;
                 r *= rk;
                 g *= rk;
                 b *= rk * 1.02;
             }
 
-            // Combine macro terrain hillshade + PBR micro-normal relief from NW directional sunlight
-            const effHx = hx + mNx * 0.0085;
-            const effHy = hy + mNy * 0.0085;
-            const slopeShade = clamp((-effHx * 46.0 - effHy * 38.0), -0.46, 0.46);
-            const shadeFactor = 1.0 + slopeShade * (isDay ? 0.96 : 0.84);
+            // === LINEAR-SPACE PHYSICALLY-BASED TERRAIN LIGHTING ===
+            // 1. Convert blended material albedo from sRGB -> Linear Radiance
+            const albR = SRGB_TO_LIN[r > 255 ? 255 : r < 0 ? 0 : (r | 0)];
+            const albG = SRGB_TO_LIN[g > 255 ? 255 : g < 0 ? 0 : (g | 0)];
+            const albB = SRGB_TO_LIN[b > 255 ? 255 : b < 0 ? 0 : (b | 0)];
 
+            // 2. Construct true 3D surface normal from macro terrain slope + PBR micro-normal map
+            const rawNx = -(hx * 42.0 + mNx * 0.58);
+            const rawNy = -(hy * 42.0 + mNy * 0.58);
+            const invN = 1 / Math.sqrt(rawNx * rawNx + rawNy * rawNy + 1.0);
+            const nx = rawNx * invN;
+            const ny = rawNy * invN;
+            const nz = invN;
+
+            // 3. Per-material physical roughness (wet sand: 0.22, snow: 0.34, granite: 0.58, forest: 0.86, grass: 0.90)
+            const sandRough = 0.76 - wetK * 0.54;
+            const rough = (0.90 * bW0 + 0.86 * bW1 + sandRough * bW2 + 0.58 * bW3 + 0.34 * bW4) * invW;
+
+            // 4. Split-temperature two-source physical irradiance:
+            //    Direct warm golden NW Sun (or cool silver Moon) + Cool Rayleigh Sky Hemisphere + Earth Bounce
+            const lx = isDay ? SUN_LX : MOON_LX;
+            const ly = isDay ? SUN_LY : MOON_LY;
+            const lz = isDay ? SUN_LZ : MOON_LZ;
+            const hxV = isDay ? SUN_HX : MOON_HX;
+            const hyV = isDay ? SUN_HY : MOON_HY;
+            const hzV = isDay ? SUN_HZ : MOON_HZ;
+
+            let ndl = nx * lx + ny * ly + nz * lz;
+            if (ndl < 0) ndl = 0;
+            const sunVis = 1.0 - relShadow * (isDay ? 0.82 : 0.72);
+            const direct = ndl * sunVis;
+            const cavityAO = clamp(1.0 - slopeMag * 8.5, 0.58, 1.0);
+            const hemi = (0.42 + 0.58 * nz) * cavityAO;
+
+            let radR, radG, radB;
             if (isDay) {
-                // Warm aerial daylight atmospheric lift so shadows stay lush and readable
-                out[0] = clamp(r * shadeFactor * 1.04 + 6, 0, 255);
-                out[1] = clamp(g * shadeFactor * 1.05 + 8, 0, 255);
-                out[2] = clamp(b * shadeFactor * 0.98 + 5, 0, 255);
+                // Warm afternoon 5100K Sun vs. Cool Rayleigh Blue Sky Hemisphere + Mossy Earth Bounce!
+                const bounce = (0.5 - 0.5 * ny) * (1.0 - ndl * 0.55) * cavityAO;
+                const irrR = direct * 1.08 + hemi * 0.17 + bounce * 0.08;
+                const irrG = direct * 0.92 + hemi * 0.25 + bounce * 0.10;
+                const irrB = direct * 0.68 + hemi * 0.39 + bounce * 0.05;
+                radR = albR * irrR;
+                radG = albG * irrG;
+                radB = albB * irrB;
             } else {
-                // Rich cool moonlit emerald-slate twilight grade matching our Night diorama sprites
-                out[0] = clamp(r * shadeFactor * 0.23 + 2, 0, 255);
-                out[1] = clamp(g * shadeFactor * 0.32 + 5, 0, 255);
-                out[2] = clamp(b * shadeFactor * 0.38 + 8, 0, 255);
+                // Cool silver-cyan Moonlight vs. Deep Indigo Night-Sky Hemisphere!
+                const irrR = direct * 0.11 + hemi * 0.020;
+                const irrG = direct * 0.18 + hemi * 0.042;
+                const irrB = direct * 0.29 + hemi * 0.078;
+                radR = albR * irrR;
+                radG = albG * irrG;
+                radB = albB * irrB;
             }
+
+            // 5. Cook-Torrance GGX Microfacet Specular + Schlick Fresnel (glistening wet sand, snow & granite facets!)
+            if (direct > 0.01 && rough < 0.72) {
+                let ndh = nx * hxV + ny * hyV + nz * hzV;
+                if (ndh > 0) {
+                    const a = rough * rough;
+                    const a2 = a * a;
+                    const denom = ndh * ndh * (a2 - 1.0) + 1.0;
+                    const D = a2 / (3.14159 * denom * denom);
+                    let ndv = nx * PBR_VX + ny * PBR_VY + nz * PBR_VZ;
+                    if (ndv < 0) ndv = 0; else if (ndv > 1) ndv = 1;
+                    const om = 1 - ndv;
+                    const om2 = om * om;
+                    const F = 0.04 + 0.96 * (om2 * om2 * om);
+                    const spec = Math.min(0.42, D * F * direct * (isDay ? 0.22 : 0.09));
+                    if (isDay) {
+                        radR += spec * 1.10;
+                        radG += spec * 0.98;
+                        radB += spec * 0.80;
+                    } else {
+                        radR += spec * 0.55;
+                        radG += spec * 0.78;
+                        radB += spec * 1.00;
+                    }
+                }
+            }
+
+            // 6. Beer-Lambert Wavelength-Dependent Rayleigh Aerial Perspective (low valleys sit in soft depth haze!)
+            const airDepth = clamp((0.76 - h) * 0.44, 0, 0.20);
+            if (airDepth > 0.005) {
+                const tR = 1.0 - airDepth * 0.36;
+                const tG = 1.0 - airDepth * 0.54;
+                const tB = 1.0 - airDepth * 0.84;
+                const fogR = isDay ? 0.14 : 0.008;
+                const fogG = isDay ? 0.21 : 0.022;
+                const fogB = isDay ? 0.30 : 0.040;
+                radR = radR * tR + fogR * (1.0 - tR);
+                radG = radG * tG + fogG * (1.0 - tG);
+                radB = radB * tB + fogB * (1.0 - tB);
+            }
+
+            // 7. ACES Filmic Tone Mapping + Gamma 2.2 Encode (zero harsh clipping, velvety filmic shadows!)
+            out[0] = linToAcesByte(radR);
+            out[1] = linToAcesByte(radG);
+            out[2] = linToAcesByte(radB);
             out[3] = 0;
             return;
         }
@@ -597,14 +711,51 @@
         const birds = [];
         const spawnedWaterTiles = new Set();
 
-        // Seamless tileable volumetric cloud patterns (lazy per-theme init at 128x128 + shared density field!)
-        const CLOUD_TEX_SIZE = 128;
-        const CLOUD_TILE_PX = 820;
-        let cloudDensCache = null;
-        let cloudShadowPatDay = null;
-        let cloudTopPatDay = null;
-        let cloudShadowPatNight = null;
-        let cloudTopPatNight = null;
+        // Dynamic physics-based 5-layer 3D volumetric cloud simulation
+        // (Schneider-Vos Perlin-Worley cumulus + curl advection + front-to-back Beer-Lambert multi-scattering + ACES)
+        const CLOUD_LUT_SIZE = 128;
+        const CLOUD_LUT_MASK = CLOUD_LUT_SIZE - 1;
+        const CLOUD_SIM_W = 352;
+        const CLOUD_SIM_H = 220;
+        const CLOUD_PAD = 22;
+        const CLOUD_WIND_X = 13.0;
+        const CLOUD_WIND_Y = 4.6;
+        let cloudLutsReady = false;
+        let cloudMacroLUT = null;
+        let cloudBillowLUT = null;
+        let cloudDetailLUT = null;
+        let cloudCurlXLUT = null;
+        let cloudCurlYLUT = null;
+        let cloudCirrusLUT = null;
+
+        const cloudTopCanvas = document.createElement('canvas');
+        cloudTopCanvas.width = CLOUD_SIM_W;
+        cloudTopCanvas.height = CLOUD_SIM_H;
+        const cloudTopCtx = cloudTopCanvas.getContext('2d');
+        const cloudTopImg = cloudTopCtx.createImageData(CLOUD_SIM_W, CLOUD_SIM_H);
+        const cloudTopBuf32 = new Uint32Array(cloudTopImg.data.buffer);
+
+        const cloudShadowCanvas = document.createElement('canvas');
+        cloudShadowCanvas.width = CLOUD_SIM_W;
+        cloudShadowCanvas.height = CLOUD_SIM_H;
+        const cloudShadowCtx = cloudShadowCanvas.getContext('2d');
+        const cloudShadowImg = cloudShadowCtx.createImageData(CLOUD_SIM_W, CLOUD_SIM_H);
+        const cloudShadowBuf32 = new Uint32Array(cloudShadowImg.data.buffer);
+
+        const CLOUD_SIM_N = CLOUD_SIM_W * CLOUD_SIM_H;
+        const cloudSimDens = new Float32Array(CLOUD_SIM_N);
+        const cloudSlice0 = new Float32Array(CLOUD_SIM_N);
+        const cloudSlice1 = new Float32Array(CLOUD_SIM_N);
+        const cloudSlice2 = new Float32Array(CLOUD_SIM_N);
+        const cloudSlice3 = new Float32Array(CLOUD_SIM_N);
+        const cloudSlice4 = new Float32Array(CLOUD_SIM_N);
+        let cloudSimDirty = true;
+        let cloudSimFrameIdx = 0;
+        let lastCloudCamX = 0;
+        let lastCloudCamY = 0;
+        let lastCloudT = 0;
+        let lastCloudW = 1280;
+        let lastCloudH = 800;
 
         // Photorealistic 2.5D aerial sprite atlas (128 KB WebP, 20 hand-extracted diorama assets!)
         // Automatically pre-bakes moonlit Night + horizontally flipped atlases on load for zero-cost 60 FPS blits.
@@ -633,80 +784,114 @@
             boat_tug:        [204, 382, 112, 73],
         };
         let atlasReady = false;
+        let atlasRawImg = null;
         let atlasDay = null;
         let atlasNight = null;
         let atlasDayFlip = null;
         let atlasNightFlip = null;
 
-        function buildDerivedAtlases(img) {
-            atlasDay = img;
-
-            // Pre-bake flipped Day atlas (zero ctx.save/scale cost when flipping left/right!)
-            const df = document.createElement('canvas');
-            df.width = ATLAS_W;
-            df.height = ATLAS_H;
-            const dfCtx = df.getContext('2d');
-            dfCtx.translate(ATLAS_W, 0);
-            dfCtx.scale(-1, 1);
-            dfCtx.drawImage(img, 0, 0);
-            atlasDayFlip = df;
-
-            // Pre-bake cool moonlit Night atlas (preserves fiery campfire embers glowing brightly!)
-            const nc = document.createElement('canvas');
-            nc.width = ATLAS_W;
-            nc.height = ATLAS_H;
-            const nCtx = nc.getContext('2d');
-            nCtx.drawImage(img, 0, 0);
-            try {
-                const nImg = nCtx.getImageData(0, 0, ATLAS_W, ATLAS_H);
-                const d = nImg.data;
-                const fp = ATLAS_RECTS.camp_firepit;
-                const fpX0 = fp[0], fpY0 = fp[1], fpX1 = fp[0] + fp[2], fpY1 = fp[1] + fp[3];
-                for (let y = 0; y < ATLAS_H; y++) {
-                    const inFireY = y >= fpY0 && y < fpY1;
-                    for (let x = 0; x < ATLAS_W; x++) {
-                        const i = (y * ATLAS_W + x) * 4;
-                        const a = d[i + 3];
-                        if (a === 0) continue;
-                        const r = d[i], g = d[i + 1], b = d[i + 2];
-                        // Keep bright campfire flames & embers incandescent at night
-                        if (inFireY && x >= fpX0 && x < fpX1 && r > 175 && g > 85 && b < 110) {
-                            d[i] = Math.min(255, r * 1.08);
-                            d[i + 1] = Math.min(255, g * 1.02);
-                            d[i + 2] = b * 0.72;
-                        } else {
-                            // Cool moonlit blue-teal twilight grade with crisp dark contrast
-                            d[i] = (r * 0.34) | 0;
-                            d[i + 1] = (g * 0.42) | 0;
-                            d[i + 2] = Math.min(255, (b * 0.49 + 6) | 0);
+        function ensureAtlasTheme(isDay) {
+            if (!atlasRawImg) return;
+            if (isDay) {
+                if (atlasDay) return;
+                const dc = document.createElement('canvas');
+                dc.width = ATLAS_W;
+                dc.height = ATLAS_H;
+                const dCtx = dc.getContext('2d');
+                dCtx.drawImage(atlasRawImg, 0, 0);
+                try {
+                    // Unified Linear-PBR split-temperature Day grade + ACES Filmic tone mapping!
+                    // Warm golden NW highlights, cool Rayleigh sky-tinted shadows — 100% matched to terrain!
+                    const dImg = dCtx.getImageData(0, 0, ATLAS_W, ATLAS_H);
+                    const dd = dImg.data;
+                    for (let i = 0; i < dd.length; i += 4) {
+                        if (dd[i + 3] === 0) continue;
+                        const lr = SRGB_TO_LIN[dd[i]];
+                        const lg = SRGB_TO_LIN[dd[i + 1]];
+                        const lb = SRGB_TO_LIN[dd[i + 2]];
+                        const lum = lr * 0.3 + lg * 0.59 + lb * 0.11;
+                        // Bright sunlit facets get warm golden sun; darker shaded facets pick up cool azure sky fill
+                        const sunW = clamp(lum * 2.4, 0, 1);
+                        const skyW = 1.0 - sunW;
+                        dd[i]     = linToAcesByte(lr * (0.98 * sunW + 0.64 * skyW) + 0.005 * skyW);
+                        dd[i + 1] = linToAcesByte(lg * (0.92 * sunW + 0.78 * skyW) + 0.009 * skyW);
+                        dd[i + 2] = linToAcesByte(lb * (0.78 * sunW + 1.04 * skyW) + 0.016 * skyW);
+                    }
+                    dCtx.putImageData(dImg, 0, 0);
+                } catch (_) {}
+                atlasDay = dc;
+                const df = document.createElement('canvas');
+                df.width = ATLAS_W;
+                df.height = ATLAS_H;
+                const dfCtx = df.getContext('2d');
+                dfCtx.translate(ATLAS_W, 0);
+                dfCtx.scale(-1, 1);
+                dfCtx.drawImage(dc, 0, 0);
+                atlasDayFlip = df;
+            } else {
+                if (atlasNight) return;
+                const nc = document.createElement('canvas');
+                nc.width = ATLAS_W;
+                nc.height = ATLAS_H;
+                const nCtx = nc.getContext('2d');
+                nCtx.drawImage(atlasRawImg, 0, 0);
+                try {
+                    // Unified Linear-PBR silver-cyan Moonlight + Indigo Night-Sky ACES grade!
+                    const nImg = nCtx.getImageData(0, 0, ATLAS_W, ATLAS_H);
+                    const d = nImg.data;
+                    const fp = ATLAS_RECTS.camp_firepit;
+                    const fpX0 = fp[0], fpY0 = fp[1], fpX1 = fp[0] + fp[2], fpY1 = fp[1] + fp[3];
+                    for (let y = 0; y < ATLAS_H; y++) {
+                        const inFireY = y >= fpY0 && y < fpY1;
+                        for (let x = 0; x < ATLAS_W; x++) {
+                            const i = (y * ATLAS_W + x) * 4;
+                            if (d[i + 3] === 0) continue;
+                            const r = d[i], g = d[i + 1], b = d[i + 2];
+                            if (inFireY && x >= fpX0 && x < fpX1 && r > 175 && g > 85 && b < 110) {
+                                d[i] = Math.min(255, (r * 1.08) | 0);
+                                d[i + 1] = Math.min(255, (g * 1.02) | 0);
+                                d[i + 2] = (b * 0.72) | 0;
+                            } else {
+                                const lr = SRGB_TO_LIN[r], lg = SRGB_TO_LIN[g], lb = SRGB_TO_LIN[b];
+                                d[i]     = linToAcesByte(lr * 0.095 + 0.002);
+                                d[i + 1] = linToAcesByte(lg * 0.165 + 0.005);
+                                d[i + 2] = linToAcesByte(lb * 0.275 + 0.011);
+                            }
                         }
                     }
-                }
-                nCtx.putImageData(nImg, 0, 0);
-            } catch (_) {
-                // Fallback if canvas is tainted (never happens for same-origin/data URI)
+                    nCtx.putImageData(nImg, 0, 0);
+                } catch (_) {}
+                atlasNight = nc;
+                const nf = document.createElement('canvas');
+                nf.width = ATLAS_W;
+                nf.height = ATLAS_H;
+                const nfCtx = nf.getContext('2d');
+                nfCtx.translate(ATLAS_W, 0);
+                nfCtx.scale(-1, 1);
+                nfCtx.drawImage(nc, 0, 0);
+                atlasNightFlip = nf;
             }
-            atlasNight = nc;
+        }
 
-            const nf = document.createElement('canvas');
-            nf.width = ATLAS_W;
-            nf.height = ATLAS_H;
-            const nfCtx = nf.getContext('2d');
-            nfCtx.translate(ATLAS_W, 0);
-            nfCtx.scale(-1, 1);
-            nfCtx.drawImage(nc, 0, 0);
-            atlasNightFlip = nf;
-
+        function buildDerivedAtlases(img) {
+            atlasRawImg = img;
+            ensureAtlasTheme(isDayMode());
             atlasReady = true;
-            // Rebuild cached botanical tree sprites using the newly loaded photorealistic atlas
             treeAtlas.day = null;
             treeAtlas.night = null;
+            // Invalidate cached tile forest/settlement bakes so they immediately upgrade to diorama sprites
+            for (const tile of tileCache.values()) {
+                tile.forestCanvas = null;
+                for (let i = 0; i < tile.settlements.length; i++) tile.settlements[i].staticCanvas = null;
+            }
+            if (groundReady && typeof startLoop === 'function') startLoop();
             if (reducedMotion) frame(performance.now());
         }
 
         function drawAtlasSprite(targetCtx, name, cx, baseY, drawH, isDay, flipX) {
             const rect = ATLAS_RECTS[name];
             if (!rect || !atlasReady) return false;
+            ensureAtlasTheme(isDay);
             const src = flipX ? (isDay ? atlasDayFlip : atlasNightFlip) : (isDay ? atlasDay : atlasNight);
             const sx = flipX ? (ATLAS_W - rect[0] - rect[2]) : rect[0];
             const sy = rect[1];
@@ -727,15 +912,49 @@
             groundImg.decoding = 'async';
             groundImg.onload = () => {
                 if (extractGroundMaterials(groundImg)) {
-                    tileCache.clear();
+                    // Progressive upgrade instead of synchronous full-viewport freeze!
+                    for (const tile of tileCache.values()) tile.needsPbr = true;
                     waterDirty = true;
-                    if (reducedMotion) frame(performance.now());
+                    if (atlasReady && typeof startLoop === 'function') startLoop();
+                    if (reducedMotion) {
+                        tileCache.clear();
+                        frame(performance.now());
+                    }
                 }
             };
             groundImg.src = window.__HEARTH_GROUND_URI__ || '/assets/sprites/hearth_ground.webp';
         }
 
-        // Pre-rendered 64x64 radial glow sprites (eliminates hundreds of per-frame createRadialGradient calls!)
+        // Physically-fitted inverse-square radiance glow sprites: I(r) = 1 / (1 + (r / r0)^2)
+        // Gives authentic hot incandescent cores + smooth long atmospheric scatter tails!
+        function makeInverseSquareGlow(cr, cg, cb, hr, hg, hb, r0) {
+            const c = document.createElement('canvas');
+            c.width = 64;
+            c.height = 64;
+            const gCtx = c.getContext('2d');
+            const img = gCtx.createImageData(64, 64);
+            const d = img.data;
+            const invR0Sq = 1 / (r0 * r0);
+            for (let y = 0; y < 64; y++) {
+                const dy = (y - 31.5) / 31.5;
+                for (let x = 0; x < 64; x++) {
+                    const dx = (x - 31.5) / 31.5;
+                    const r2 = dx * dx + dy * dy;
+                    if (r2 >= 1.0) continue;
+                    // Smooth window to 0 at r = 1 multiplied by true inverse-square falloff
+                    const win = 1.0 - r2;
+                    const att = (win * win) / (1.0 + r2 * invR0Sq);
+                    const coreMix = att * att;
+                    const idx = (y * 64 + x) * 4;
+                    d[idx]     = Math.min(255, (hr + (cr - hr) * coreMix) | 0);
+                    d[idx + 1] = Math.min(255, (hg + (cg - hg) * coreMix) | 0);
+                    d[idx + 2] = Math.min(255, (hb + (cb - hb) * coreMix) | 0);
+                    d[idx + 3] = Math.min(255, (att * 255) | 0);
+                }
+            }
+            gCtx.putImageData(img, 0, 0);
+            return c;
+        }
         function makeGlowSprite(stops) {
             const c = document.createElement('canvas');
             c.width = 64;
@@ -747,23 +966,9 @@
             gCtx.fillRect(0, 0, 64, 64);
             return c;
         }
-        const spriteGlowAmber = makeGlowSprite([
-            [0, 'rgba(255, 240, 185, 0.95)'],
-            [0.25, 'rgba(255, 178, 72, 0.48)'],
-            [0.60, 'rgba(225, 102, 32, 0.14)'],
-            [1, 'rgba(225, 102, 32, 0)'],
-        ]);
-        const spriteGlowWhite = makeGlowSprite([
-            [0, 'rgba(255, 255, 255, 1)'],
-            [0.35, 'rgba(255, 252, 240, 0.45)'],
-            [1, 'rgba(255, 255, 255, 0)'],
-        ]);
-        const spriteGlowEmerald = makeGlowSprite([
-            [0, 'rgba(220, 255, 236, 0.98)'],
-            [0.28, 'rgba(105, 245, 175, 0.44)'],
-            [0.65, 'rgba(56, 196, 142, 0.10)'],
-            [1, 'rgba(56, 196, 142, 0)'],
-        ]);
+        const spriteGlowAmber = makeInverseSquareGlow(255, 246, 206, 238, 128, 38, 0.28);
+        const spriteGlowWhite = makeInverseSquareGlow(255, 255, 255, 224, 240, 255, 0.30);
+        const spriteGlowEmerald = makeInverseSquareGlow(232, 255, 242, 48, 212, 148, 0.28);
         const spriteSmokeDay = makeGlowSprite([
             [0, 'rgba(242, 238, 228, 1)'],
             [1, 'rgba(242, 238, 228, 0)'],
@@ -773,7 +978,7 @@
             [1, 'rgba(155, 185, 174, 0)'],
         ]);
 
-        // Cached full-screen atmosphere overlay (horizon haze + NW light wash + lens vignette in 1 drawImage!)
+        // Cached full-screen physical atmosphere overlay (Rayleigh horizon scatter + NW Mie sun sheen + optical vignette!)
         const atmoCanvas = document.createElement('canvas');
         const atmoCtx = atmoCanvas.getContext('2d');
         let atmoTheme = '';
@@ -783,136 +988,540 @@
             atmoCtx.clearRect(0, 0, width, height);
             const hz = atmoCtx.createLinearGradient(0, 0, 0, height);
             if (isDay) {
-                hz.addColorStop(0, 'rgba(218, 232, 228, 0.28)');
-                hz.addColorStop(0.38, 'rgba(236, 236, 224, 0.08)');
-                hz.addColorStop(1, 'rgba(245, 240, 228, 0.02)');
+                // Cool Rayleigh aerial perspective depth along distant northern horizon
+                hz.addColorStop(0, 'rgba(118, 152, 184, 0.24)');
+                hz.addColorStop(0.32, 'rgba(98, 128, 152, 0.06)');
+                hz.addColorStop(1, 'rgba(14, 22, 20, 0.05)');
             } else {
-                hz.addColorStop(0, 'rgba(10, 26, 24, 0.34)');
-                hz.addColorStop(0.42, 'rgba(6, 15, 12, 0.14)');
-                hz.addColorStop(1, 'rgba(4, 10, 8, 0.06)');
+                hz.addColorStop(0, 'rgba(12, 28, 42, 0.34)');
+                hz.addColorStop(0.42, 'rgba(6, 16, 24, 0.14)');
+                hz.addColorStop(1, 'rgba(4, 10, 12, 0.06)');
             }
             atmoCtx.fillStyle = hz;
             atmoCtx.fillRect(0, 0, width, height);
 
-            const dl = atmoCtx.createRadialGradient(width * 0.06, height * 0.04, 10, width * 0.12, height * 0.08, Math.max(width, height) * 0.72);
+            // Physical Mie forward-scattering golden-hour glow from NW Sun (or cool silver Moon)
+            const dl = atmoCtx.createRadialGradient(width * 0.04, height * 0.02, 8, width * 0.14, height * 0.10, Math.max(width, height) * 0.78);
             if (isDay) {
-                dl.addColorStop(0, 'rgba(255, 244, 206, 0.18)');
-                dl.addColorStop(0.45, 'rgba(255, 238, 195, 0.05)');
-                dl.addColorStop(1, 'rgba(255, 238, 195, 0)');
+                dl.addColorStop(0, 'rgba(255, 222, 162, 0.16)');
+                dl.addColorStop(0.35, 'rgba(255, 206, 138, 0.05)');
+                dl.addColorStop(1, 'rgba(255, 200, 130, 0)');
             } else {
-                dl.addColorStop(0, 'rgba(142, 208, 226, 0.11)');
-                dl.addColorStop(0.48, 'rgba(72, 134, 152, 0.03)');
-                dl.addColorStop(1, 'rgba(40, 90, 110, 0)');
+                dl.addColorStop(0, 'rgba(138, 202, 238, 0.13)');
+                dl.addColorStop(0.45, 'rgba(68, 132, 172, 0.04)');
+                dl.addColorStop(1, 'rgba(36, 86, 122, 0)');
             }
             atmoCtx.fillStyle = dl;
             atmoCtx.fillRect(0, 0, width, height);
 
             const vig = atmoCtx.createRadialGradient(
-                width * 0.5, height * 0.5, Math.min(width, height) * 0.36,
+                width * 0.5, height * 0.5, Math.min(width, height) * 0.34,
                 width * 0.5, height * 0.5, Math.hypot(width, height) * 0.58
             );
             vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
-            vig.addColorStop(1, isDay ? 'rgba(14, 24, 18, 0.18)' : 'rgba(0, 4, 3, 0.34)');
+            vig.addColorStop(1, isDay ? 'rgba(8, 16, 20, 0.30)' : 'rgba(0, 4, 8, 0.40)');
             atmoCtx.fillStyle = vig;
             atmoCtx.fillRect(0, 0, width, height);
             atmoTheme = isDay ? 'day' : 'night';
         }
 
-        function buildCloudPair(isDay) {
-            const shC = document.createElement('canvas');
-            const topC = document.createElement('canvas');
-            shC.width = topC.width = CLOUD_TEX_SIZE;
-            shC.height = topC.height = CLOUD_TEX_SIZE;
-            const shCtx = shC.getContext('2d');
-            const topCtx = topC.getContext('2d');
-            const shImg = shCtx.createImageData(CLOUD_TEX_SIZE, CLOUD_TEX_SIZE);
-            const topImg = topCtx.createImageData(CLOUD_TEX_SIZE, CLOUD_TEX_SIZE);
-            const shD = shImg.data;
-            const topD = topImg.data;
-
-            // Precompute puffy cumulus cloud density field ONCE and share across Day & Night themes!
-            if (!cloudDensCache) {
-                cloudDensCache = new Float32Array(CLOUD_TEX_SIZE * CLOUD_TEX_SIZE);
-                for (let y = 0; y < CLOUD_TEX_SIZE; y++) {
-                    const v = y / CLOUD_TEX_SIZE;
-                    for (let x = 0; x < CLOUD_TEX_SIZE; x++) {
-                        const u = x / CLOUD_TEX_SIZE;
-                        const warpX = periodicFbm(u + 0.17, v + 0.31, 2, 2) * 0.09;
-                        const warpY = periodicFbm(u + 0.59, v + 0.11, 2, 2) * 0.09;
-                        // Smooth cohesive cumulus macro-shapes (period 2) + billowy puff octaves (period 4..32)
-                        const macro = periodicFbm(u + warpX, v + warpY, 2, 3);
-                        const puffs = periodicFbm(u * 2 + warpX * 0.6 + 0.41, v * 2 + warpY * 0.6 + 0.23, 4, 4);
-                        // Rounded cumulus envelope (~22% coverage: distinct fluffy clouds with crisp clear air between them)
-                        const raw = macro * 0.66 + puffs * 0.34;
-                        const d = smoothstep(clamp((raw - 0.565) / 0.20, 0, 1));
-                        cloudDensCache[y * CLOUD_TEX_SIZE + x] = d * d * (1.25 - 0.25 * d);
-                    }
+        // Pre-baked 128x128 analog CRT RF phosphor grain tile (0 per-frame allocation, subtle living film/tube static)
+        const crtGrainCanvas = document.createElement('canvas');
+        crtGrainCanvas.width = 128;
+        crtGrainCanvas.height = 128;
+        const crtGrainCtx = crtGrainCanvas.getContext('2d');
+        {
+            const img = crtGrainCtx.createImageData(128, 128);
+            const d = img.data;
+            for (let y = 0; y < 128; y++) {
+                const lineBias = (y % 3 === 0) ? -14 : 6;
+                for (let x = 0; x < 128; x++) {
+                    const idx = (y * 128 + x) * 4;
+                    const n1 = hash2(x * 13 + 7, y * 19 + 3);
+                    const n2 = hash2((x >> 1) * 29 + 11, (y >> 1) * 31 + 5);
+                    const v = clamp(Math.round((n1 * 0.65 + n2 * 0.35) * 255 + lineBias), 0, 255);
+                    // Subtle warm-green phosphor bias on monochrome RF snow
+                    d[idx] = clamp(v - 6, 0, 255);
+                    d[idx + 1] = clamp(v + 4, 0, 255);
+                    d[idx + 2] = clamp(v - 2, 0, 255);
+                    d[idx + 3] = 255;
                 }
             }
-            const dens = cloudDensCache;
+            crtGrainCtx.putImageData(img, 0, 0);
+        }
+        const crtGrainPattern = ctx.createPattern(crtGrainCanvas, 'repeat');
 
-            // Volumetric multi-sample NW sunlight / SE self-shadowing across cumulus domes
-            for (let y = 0; y < CLOUD_TEX_SIZE; y++) {
-                const ym1 = (y - 3 + CLOUD_TEX_SIZE) % CLOUD_TEX_SIZE;
-                const ym2 = (y - 8 + CLOUD_TEX_SIZE) % CLOUD_TEX_SIZE;
-                for (let x = 0; x < CLOUD_TEX_SIZE; x++) {
-                    const xm1 = (x - 3 + CLOUD_TEX_SIZE) % CLOUD_TEX_SIZE;
-                    const xm2 = (x - 8 + CLOUD_TEX_SIZE) % CLOUD_TEX_SIZE;
-                    const idx = y * CLOUD_TEX_SIZE + x;
-                    const d = dens[idx];
-                    if (d <= 0.005) continue;
-
-                    // Optical shadow march toward NW sun/moon for realistic 3D puffy cloud volume
-                    const occ = dens[ym1 * CLOUD_TEX_SIZE + xm1] * 0.52 + dens[ym2 * CLOUD_TEX_SIZE + xm2] * 0.48;
-                    const lit = clamp(0.66 + (d - occ) * 1.55 - occ * 0.32, 0.14, 1.0);
-                    const pIdx = idx * 4;
-
-                    // Soft dark ground cloud shadow (offset SE when drawn)
-                    shD[pIdx] = isDay ? 10 : 2;
-                    shD[pIdx + 1] = isDay ? 22 : 5;
-                    shD[pIdx + 2] = isDay ? 32 : 9;
-                    shD[pIdx + 3] = Math.round(d * (isDay ? 72 : 58));
-
-                    // Overhead sculpted 3D cumulus cloud (bright sunlit NW crowns, cool soft SE undersides)
-                    if (isDay) {
-                        const r = 172 + lit * 83;
-                        const g = 186 + lit * 68;
-                        const b = 204 + lit * 49;
-                        topD[pIdx] = r > 255 ? 255 : r;
-                        topD[pIdx + 1] = g > 255 ? 255 : g;
-                        topD[pIdx + 2] = b > 255 ? 255 : b;
-                        topD[pIdx + 3] = Math.round(Math.pow(d, 0.78) * 148);
-                    } else {
-                        const r = 18 + lit * 54;
-                        const g = 32 + lit * 72;
-                        const b = 46 + lit * 84;
-                        topD[pIdx] = r;
-                        topD[pIdx + 1] = g;
-                        topD[pIdx + 2] = b;
-                        topD[pIdx + 3] = Math.round(Math.pow(d, 0.82) * 96);
-                    }
-                }
-            }
-            shCtx.putImageData(shImg, 0, 0);
-            topCtx.putImageData(topImg, 0, 0);
-            return {
-                shadow: ctx.createPattern(shC, 'repeat'),
-                top: ctx.createPattern(topC, 'repeat'),
-            };
+        function drawCrtAnalogGrain(t, isDay) {
+            if (!crtGrainPattern) return;
+            const step = reducedMotion ? 0 : Math.floor(t * 15);
+            const ox = (step * 47) & 127;
+            const oy = (step * 73) & 127;
+            ctx.save();
+            ctx.globalAlpha = isDay ? 0.055 : 0.068;
+            ctx.translate(-ox, -oy);
+            ctx.fillStyle = crtGrainPattern;
+            ctx.fillRect(ox, oy, width, height);
+            ctx.restore();
         }
 
-        function ensureCloudTextures(isDay) {
-            if (isDay) {
-                if (!cloudShadowPatDay) {
-                    const dPair = buildCloudPair(true);
-                    cloudShadowPatDay = dPair.shadow;
-                    cloudTopPatDay = dPair.top;
+        // Precompute seamless 128x128 physical atmospheric basis LUTs ONCE (<3ms):
+        //  1) 3-octave inverted Worley cellular domes (puffy cauliflower cumulus turrets)
+        //  2) Macro synoptic Perlin humidity/weather field (clear corridors & active cloud streets)
+        //  3) Divergence-free 2D curl-noise turbulence field (swirling fluid wind shear)
+        //  4) High-altitude wind-sheared cirrus ice-crystal filament field
+        function periodicWorley(u, v, period, seedOff) {
+            const gx = u * period;
+            const gy = v * period;
+            const ix = Math.floor(gx);
+            const iy = Math.floor(gy);
+            const fx = gx - ix;
+            const fy = gy - iy;
+            let minD2 = 9.0;
+            for (let dy = -1; dy <= 1; dy++) {
+                const ny = ((iy + dy) % period + period) % period;
+                for (let dx = -1; dx <= 1; dx++) {
+                    const nx = ((ix + dx) % period + period) % period;
+                    const px = dx + 0.14 + hash2(nx * 19 + seedOff, ny * 37 + seedOff * 3) * 0.72;
+                    const py = dy + 0.14 + hash2(nx * 41 + seedOff * 5, ny * 23 + seedOff * 7) * 0.72;
+                    const rx = px - fx;
+                    const ry = py - fy;
+                    const d2 = rx * rx + ry * ry;
+                    if (d2 < minD2) minD2 = d2;
                 }
-            } else if (!cloudShadowPatNight) {
-                const nPair = buildCloudPair(false);
-                cloudShadowPatNight = nPair.shadow;
-                cloudTopPatNight = nPair.top;
             }
+            const dist = Math.sqrt(minD2);
+            return clamp(1.0 - dist * 1.12, 0, 1);
+        }
+
+        function ensureCloudPhysicsLUTs() {
+            if (cloudLutsReady) return;
+            const S = CLOUD_LUT_SIZE;
+            const N = S * S;
+            cloudMacroLUT = new Float32Array(N);
+            cloudBillowLUT = new Float32Array(N);
+            cloudDetailLUT = new Float32Array(N);
+            cloudCurlXLUT = new Float32Array(N);
+            cloudCurlYLUT = new Float32Array(N);
+            cloudCirrusLUT = new Float32Array(N);
+            const psi = new Float32Array(N);
+
+            for (let y = 0; y < S; y++) {
+                const v = y / S;
+                const row = y * S;
+                for (let x = 0; x < S; x++) {
+                    const u = x / S;
+                    const idx = row + x;
+
+                    // 1. Macro coherent cumulus formations (Perlin-Worley hybrid: distinct cloud islands + clear sky corridors)
+                    const pMacro = periodicFbm(u + 0.17, v + 0.31, 2, 3);
+                    const wMacro = periodicWorley(u, v, 2, 13) * 0.58 + periodicWorley(u, v, 4, 29) * 0.42;
+                    cloudMacroLUT[idx] = pMacro * 0.54 + wMacro * 0.46;
+
+                    // 2. Smooth bulbous cauliflower convective towers (broad rounded 3D domes, zero harsh noise)
+                    const wMid1 = periodicWorley(u, v, 4, 47);
+                    const wMid2 = periodicWorley(u, v, 8, 73);
+                    const rawMid = wMid1 * 0.66 + wMid2 * 0.34;
+                    cloudBillowLUT[idx] = smoothstep(clamp((rawMid - 0.10) * 1.24, 0, 1));
+
+                    // 3. Delicate boiling cumulus puffs & wispy evaporative vapor fringe detail
+                    const wFine1 = periodicWorley(u, v, 8, 97);
+                    const wFine2 = periodicWorley(u, v, 16, 131);
+                    const fFine = periodicFbm(u * 2 + 0.61, v * 2 + 0.19, 8, 2);
+                    const rawFine = wFine1 * 0.48 + wFine2 * 0.30 + fFine * 0.22;
+                    cloudDetailLUT[idx] = clamp((rawFine - 0.08) * 1.22, 0, 1);
+
+                    // 4. Streamfunction for divergence-free curl turbulence
+                    psi[idx] = periodicFbm(u + 0.47, v + 0.71, 2, 2);
+
+                    // 5. High-altitude wind-sheared ice-crystal cirrus streaks
+                    const sh = periodicFbm(u + 0.31, v + 0.19, 2, 2) * 0.16;
+                    const s1 = periodicFbm(u + sh, (v * 2 + u * 0.55) % 1, 2, 3);
+                    const s2 = periodicFbm((u * 2 + sh * 0.5) % 1, (v * 4) % 1, 4, 2);
+                    const cd = smoothstep(clamp((s1 * 0.68 + s2 * 0.32 - 0.58) / 0.22, 0, 1));
+                    cloudCirrusLUT[idx] = cd * cd;
+                }
+            }
+
+            // Central-difference curl of streamfunction: vx = dPsi/dv, vy = -dPsi/du
+            for (let y = 0; y < S; y++) {
+                const ym = ((y - 1) & CLOUD_LUT_MASK) * S;
+                const yp = ((y + 1) & CLOUD_LUT_MASK) * S;
+                const row = y * S;
+                for (let x = 0; x < S; x++) {
+                    const xm = (x - 1) & CLOUD_LUT_MASK;
+                    const xp = (x + 1) & CLOUD_LUT_MASK;
+                    const idx = row + x;
+                    cloudCurlXLUT[idx] = (psi[yp + x] - psi[ym + x]) * 22.0;
+                    cloudCurlYLUT[idx] = -(psi[row + xp] - psi[row + xm]) * 22.0;
+                }
+            }
+            cloudLutsReady = true;
+        }
+
+        function sampleCloudLUT(lut, fx, fy) {
+            const m = CLOUD_LUT_MASK;
+            const ix0 = Math.floor(fx);
+            const iy0 = Math.floor(fy);
+            const tx = fx - ix0;
+            const ty = fy - iy0;
+            const x0 = ix0 & m;
+            const x1 = (ix0 + 1) & m;
+            const y0 = (iy0 & m) * CLOUD_LUT_SIZE;
+            const y1 = ((iy0 + 1) & m) * CLOUD_LUT_SIZE;
+            const a = lut[y0 + x0] + (lut[y0 + x1] - lut[y0 + x0]) * tx;
+            const b = lut[y1 + x0] + (lut[y1 + x1] - lut[y1 + x0]) * tx;
+            return a + (b - a) * ty;
+        }
+
+        // Dynamic physics-based 5-Layer True 3D Volumetric Raymarched Cumulus & Cirrus Engine!
+        // Computes 5 true 3D altitude density slabs (flat shadowed LCL base -> bulbous billowing mid-body
+        // -> towering sunlit cauliflower crowns) with curl turbulence, vertical wind shear, front-to-back
+        // volumetric Beer-Lambert radiative transfer, 3-octave multi-scattering (Frostbite/UE5),
+        // 3D inter-slice self-shadowing, Henyey-Greenstein silver lining & unmultiplied ACES tone mapping!
+        function stepCloudPhysics(t, isDay) {
+            ensureCloudPhysicsLUTs();
+            const shouldStep = cloudSimDirty || ((cloudSimFrameIdx++ % 6) === 0);
+            if (!shouldStep) return;
+
+            cloudSimDirty = false;
+            lastCloudCamX = camX;
+            lastCloudCamY = camY;
+            lastCloudT = t;
+            lastCloudW = width;
+            lastCloudH = height;
+
+            const W = CLOUD_SIM_W;
+            const H = CLOUD_SIM_H;
+            const innerW = W - CLOUD_PAD * 2;
+            const innerH = H - CLOUD_PAD * 2;
+            const cellW = width / innerW;
+            const cellH = height / innerH;
+            const invTilt = 1 / TILT_Y;
+
+            // Tropospheric wind advection + divergence-free curl swirl + upper-level vertical wind shear
+            const baseCamX = camX * 1.16 - t * CLOUD_WIND_X;
+            const baseCamY = camY * 1.16 - t * CLOUD_WIND_Y;
+            const curlShiftX = t * 0.95;
+            const curlShiftY = t * 0.34;
+            const shearX = -t * 4.8;
+            const shearY = -t * 1.8;
+            const weatherEvoX = t * 0.68;
+            const weatherEvoY = -t * 0.42;
+            const cirrusCamX = camX * 1.38 - t * 22.5;
+            const cirrusCamY = camY * 1.38 - t * 8.2;
+
+            const S = CLOUD_LUT_SIZE;
+            const kMacro = S / 1180;
+            const kCurl = S / 560;
+            const kBillow = S / 410;
+            const kDetail = S / 195;
+            const kCirrus = S / 960;
+
+            // PASS 1: Populate 5 true 3D altitude density slices (s0=base 0.10 .. s4=crown 0.90)
+            for (let gy = 0; gy < H; gy++) {
+                const sy = (gy - CLOUD_PAD + 0.5) * cellH;
+                const wy = baseCamY + sy * invTilt;
+                const row = gy * W;
+                const mv = (wy + weatherEvoY) * kMacro;
+                const cv = (wy + curlShiftY) * kCurl;
+                const bv0 = wy * kBillow;
+                const dv0 = (wy + shearY) * kDetail;
+                for (let gx = 0; gx < W; gx++) {
+                    const sx = (gx - CLOUD_PAD + 0.5) * cellW;
+                    const wx = baseCamX + sx;
+
+                    const cu = (wx + curlShiftX) * kCurl;
+                    const curlX = sampleCloudLUT(cloudCurlXLUT, cu, cv);
+                    const curlY = sampleCloudLUT(cloudCurlYLUT, cu, cv);
+
+                    const macro = sampleCloudLUT(cloudMacroLUT, (wx + weatherEvoX) * kMacro + curlX * 0.40, mv + curlY * 0.40);
+                    const idx = row + gx;
+                    if (macro < 0.475) {
+                        cloudSlice0[idx] = 0;
+                        cloudSlice1[idx] = 0;
+                        cloudSlice2[idx] = 0;
+                        cloudSlice3[idx] = 0;
+                        cloudSlice4[idx] = 0;
+                        cloudSimDens[idx] = 0;
+                        continue;
+                    }
+
+                    // Smooth bulbous convective domes + wind-sheared boiling cumulus tufts (2 altitude phases!)
+                    const bx = wx * kBillow + curlX * 0.65;
+                    const by = bv0 + curlY * 0.65;
+                    const billowLow = sampleCloudLUT(cloudBillowLUT, bx, by);
+                    const billowHigh = sampleCloudLUT(cloudBillowLUT, bx * 1.12 + 19.3, by * 1.12 + 11.7);
+                    const detail = sampleCloudLUT(cloudDetailLUT, (wx + shearX) * kDetail - curlY * 0.52, dv0 + curlX * 0.52);
+
+                    const baseCov = clamp((macro - 0.485) / 0.275, 0, 1);
+                    const coreBody = baseCov * 0.74 + billowLow * 0.44 - 0.385;
+                    if (coreBody <= 0.002) {
+                        cloudSlice0[idx] = 0;
+                        cloudSlice1[idx] = 0;
+                        cloudSlice2[idx] = 0;
+                        cloudSlice3[idx] = 0;
+                        cloudSlice4[idx] = 0;
+                        cloudSimDens[idx] = 0;
+                        continue;
+                    }
+
+                    // Delicate wispy erosion at outer edges, solid billowing density inside cores
+                    const edgeW = 1.0 - clamp(coreBody * 1.8, 0, 1);
+                    const erode = (1.0 - detail) * edgeW * 0.22;
+
+                    // Slice 0 (z=0.10): Flat shadowed cumulus condensation base (broad footprint)
+                    const d0 = smoothstep(clamp((coreBody - erode * 0.85) * 2.25, 0, 1)) * 0.88;
+                    // Slice 1 (z=0.30): Dense wide billowing lower belly
+                    const d1 = smoothstep(clamp((coreBody + billowLow * 0.08 - erode) * 2.45, 0, 1));
+                    // Slice 2 (z=0.50): Sculpted mid-altitude cauliflower lobes
+                    const midSig = baseCov * 0.68 + (billowLow * 0.55 + billowHigh * 0.45) * 0.52 - 0.46 - erode * 1.1;
+                    const d2 = smoothstep(clamp(midSig * 2.55, 0, 1));
+                    // Slice 3 (z=0.72): Towering sunlit convective domes with clear gaps between puffs!
+                    const hiSig = baseCov * 0.60 + billowHigh * 0.56 + detail * 0.14 - 0.62 - erode * 1.15;
+                    const d3 = smoothstep(clamp(hiSig * 2.75, 0, 1));
+                    // Slice 4 (z=0.90): Highest sunlit cumulus anvil/cauliflower peaks
+                    const peakSig = baseCov * 0.54 + billowHigh * 0.58 + detail * 0.18 - 0.75 - erode * 1.1;
+                    const d4 = smoothstep(clamp(peakSig * 2.95, 0, 1));
+
+                    cloudSlice0[idx] = d0;
+                    cloudSlice1[idx] = d1;
+                    cloudSlice2[idx] = d2;
+                    cloudSlice3[idx] = d3;
+                    cloudSlice4[idx] = d4;
+                    cloudSimDens[idx] = clamp(d0 * 0.24 + d1 * 0.26 + d2 * 0.22 + d3 * 0.16 + d4 * 0.12, 0, 1);
+                }
+            }
+
+            // PASS 2: True Oblique Front-to-Back 5-Layer 3D Volumetric Raymarch + Multi-Octave Beer-Lambert
+            //         + 3D Inter-Slice NW Self-Shadowing + Unmultiplied ACES Filmic + Ground Shadow Map!
+            cloudTopBuf32.fill(0);
+            cloudShadowBuf32.fill(0);
+            const topD = cloudTopImg.data;
+            const shD = cloudShadowImg.data;
+
+            const shR = isDay ? 6 : 1;
+            const shG = isDay ? 14 : 4;
+            const shB = isDay ? 24 : 9;
+            const shMaxA = isDay ? 144 : 94;
+            const sigmaSlice = isDay ? 1.48 : 1.08;
+
+            // Oblique camera vertical projection offsets (taller upper slices rise smoothly northward & shear subtly E)
+            // s=4 (top crown) .. s=0 (flat base)
+            const shiftY4 = 8, shiftX4 = -2;
+            const shiftY3 = 6, shiftX3 = -1;
+            const shiftY2 = 4, shiftX2 = -1;
+            const shiftY1 = 2, shiftX1 = 0;
+
+            for (let gy = 2; gy < H - 10; gy++) {
+                const row = gy * W;
+                const sy = (gy - CLOUD_PAD + 0.5) * cellH;
+                const cirV = (cirrusCamY + sy * invTilt) * kCirrus;
+                const r0 = row;
+                const r1 = (gy + shiftY1) * W;
+                const r2 = (gy + shiftY2) * W;
+                const r3 = (gy + shiftY3) * W;
+                const r4 = (gy + shiftY4) * W;
+
+                for (let gx = 4; gx < W - 4; gx++) {
+                    const idx = row + gx;
+                    const pIdx = idx * 4;
+
+                    // Real integrated vertical liquid-water-path ground shadow
+                    const lwp = cloudSimDens[idx];
+                    if (lwp > 0.008) {
+                        const shA = Math.round((1.0 - Math.exp(-lwp * 2.55)) * shMaxA);
+                        if (shA > 1) {
+                            shD[pIdx] = shR;
+                            shD[pIdx + 1] = shG;
+                            shD[pIdx + 2] = shB;
+                            shD[pIdx + 3] = shA;
+                        }
+                    }
+
+                    // Sample the 5 true 3D slices along the oblique camera ray (front-to-back: s4 top -> s0 base)
+                    const x4 = gx + shiftX4, x3 = gx + shiftX3, x2 = gx + shiftX2, x1 = gx + shiftX1;
+                    const d4 = cloudSlice4[r4 + x4];
+                    const d3 = cloudSlice3[r3 + x3];
+                    const d2 = cloudSlice2[r2 + x2];
+                    const d1 = cloudSlice1[r1 + x1];
+                    const d0 = cloudSlice0[r0 + gx];
+
+                    const sx = (gx - CLOUD_PAD + 0.5) * cellW;
+                    const cirVal = sampleCloudLUT(cloudCirrusLUT, (cirrusCamX + sx) * kCirrus, cirV);
+
+                    if (d4 <= 0.004 && d3 <= 0.004 && d2 <= 0.004 && d1 <= 0.004 && d0 <= 0.004) {
+                        if (cirVal > 0.02) {
+                            if (isDay) {
+                                topD[pIdx] = 222; topD[pIdx + 1] = 228; topD[pIdx + 2] = 236;
+                                topD[pIdx + 3] = Math.round(cirVal * 48);
+                            } else {
+                                topD[pIdx] = 44; topD[pIdx + 1] = 72; topD[pIdx + 2] = 104;
+                                topD[pIdx + 3] = Math.round(cirVal * 34);
+                            }
+                        }
+                        continue;
+                    }
+
+                    let trans = 1.0;
+                    let accR = 0.0, accG = 0.0, accB = 0.0;
+
+                    // --- SLICE 4 (z=0.90, Towering Sunlit Cauliflower Crowns) ---
+                    if (d4 > 0.004) {
+                        let tau = 0.0;
+                        if (x4 >= 3 && gy + shiftY4 >= 3) {
+                            tau += cloudSlice4[(gy + shiftY4 - 2) * W + (x4 - 2)] * 0.68;
+                            if (x4 >= 6 && gy + shiftY4 >= 6) tau += cloudSlice4[(gy + shiftY4 - 5) * W + (x4 - 5)] * 0.44;
+                        }
+                        const oct0 = Math.exp(-tau * 1.95);
+                        const oct1 = 0.54 * Math.exp(-tau * 0.55);
+                        const oct2 = 0.24 * Math.exp(-tau * 0.16);
+                        const powder = 1.0 - 0.42 * Math.exp(-d4 * 3.8);
+                        const sunE = (oct0 * 0.64 + oct1 * 0.25 + oct2 * 0.11) * powder;
+                        const silver = (1.0 - d4) * d4 * 2.8 * oct0;
+                        const sliceExt = Math.exp(-d4 * sigmaSlice);
+                        const w = trans * (1.0 - sliceExt);
+                        if (isDay) {
+                            accR += w * (2.35 * sunE + 0.30 + 0.72 * silver);
+                            accG += w * (2.18 * sunE + 0.42 + 0.66 * silver);
+                            accB += w * (1.92 * sunE + 0.68 + 0.58 * silver);
+                        } else {
+                            accR += w * (0.115 * sunE + 0.012 + 0.048 * silver);
+                            accG += w * (0.178 * sunE + 0.025 + 0.072 * silver);
+                            accB += w * (0.285 * sunE + 0.052 + 0.105 * silver);
+                        }
+                        trans *= sliceExt;
+                    }
+
+                    // --- SLICE 3 (z=0.72, Upper Convective Domes — shadowed by Slice 4 NW towers!) ---
+                    if (d3 > 0.004 && trans > 0.025) {
+                        let tau = 0.0;
+                        const y3 = gy + shiftY3;
+                        if (x3 >= 4 && y3 >= 4) {
+                            tau += cloudSlice4[(y3 - 2) * W + (x3 - 2)] * 1.35;
+                            tau += cloudSlice3[(y3 - 3) * W + (x3 - 2)] * 0.64;
+                            if (x3 >= 8 && y3 >= 8) tau += cloudSlice4[(y3 - 6) * W + (x3 - 5)] * 0.95;
+                        }
+                        const oct0 = Math.exp(-tau * 1.95);
+                        const oct1 = 0.54 * Math.exp(-tau * 0.55);
+                        const oct2 = 0.24 * Math.exp(-tau * 0.16);
+                        const powder = 1.0 - 0.45 * Math.exp(-d3 * 3.6);
+                        const sunE = (oct0 * 0.62 + oct1 * 0.26 + oct2 * 0.12) * powder;
+                        const silver = (1.0 - d3) * d3 * 2.6 * oct0;
+                        const sliceExt = Math.exp(-d3 * sigmaSlice);
+                        const w = trans * (1.0 - sliceExt);
+                        if (isDay) {
+                            accR += w * (2.12 * sunE + 0.25 + 0.60 * silver);
+                            accG += w * (1.96 * sunE + 0.36 + 0.55 * silver);
+                            accB += w * (1.72 * sunE + 0.62 + 0.48 * silver);
+                        } else {
+                            accR += w * (0.098 * sunE + 0.010 + 0.042 * silver);
+                            accG += w * (0.152 * sunE + 0.021 + 0.062 * silver);
+                            accB += w * (0.246 * sunE + 0.046 + 0.092 * silver);
+                        }
+                        trans *= sliceExt;
+                    }
+
+                    // --- SLICE 2 (z=0.50, Mid-Altitude Billowing Body — shadowed by Slices 3 & 4 NW!) ---
+                    if (d2 > 0.004 && trans > 0.025) {
+                        let tau = 0.22 * d2;
+                        const y2 = gy + shiftY2;
+                        if (x2 >= 5 && y2 >= 5) {
+                            tau += cloudSlice3[(y2 - 2) * W + (x2 - 2)] * 1.15;
+                            tau += cloudSlice4[(y2 - 4) * W + (x2 - 4)] * 1.20;
+                            tau += cloudSlice2[(y2 - 3) * W + (x2 - 2)] * 0.55;
+                            if (x2 >= 10 && y2 >= 10) tau += cloudSlice3[(y2 - 7) * W + (x2 - 6)] * 0.80;
+                        }
+                        const oct0 = Math.exp(-tau * 1.95);
+                        const oct1 = 0.54 * Math.exp(-tau * 0.55);
+                        const oct2 = 0.24 * Math.exp(-tau * 0.16);
+                        const powder = 1.0 - 0.48 * Math.exp(-d2 * 3.4);
+                        const sunE = (oct0 * 0.60 + oct1 * 0.27 + oct2 * 0.13) * powder;
+                        const silver = (1.0 - d2) * d2 * 2.2 * oct0;
+                        const sliceExt = Math.exp(-d2 * sigmaSlice);
+                        const w = trans * (1.0 - sliceExt);
+                        if (isDay) {
+                            accR += w * (1.78 * sunE + 0.18 + 0.46 * silver);
+                            accG += w * (1.64 * sunE + 0.28 + 0.42 * silver);
+                            accB += w * (1.44 * sunE + 0.52 + 0.36 * silver);
+                        } else {
+                            accR += w * (0.078 * sunE + 0.008 + 0.032 * silver);
+                            accG += w * (0.122 * sunE + 0.017 + 0.048 * silver);
+                            accB += w * (0.200 * sunE + 0.038 + 0.072 * silver);
+                        }
+                        trans *= sliceExt;
+                    }
+
+                    // --- SLICE 1 (z=0.30, Lower Billowing Belly — rich cool Rayleigh shadows!) ---
+                    if (d1 > 0.004 && trans > 0.025) {
+                        let tau = 0.52 * d1;
+                        const y1 = gy + shiftY1;
+                        if (x1 >= 6 && y1 >= 6) {
+                            tau += cloudSlice2[(y1 - 2) * W + (x1 - 2)] * 1.10;
+                            tau += cloudSlice3[(y1 - 5) * W + (x1 - 4)] * 1.15;
+                            tau += cloudSlice4[(y1 - 8) * W + (x1 - 7)] * 1.05;
+                            tau += cloudSlice1[(y1 - 3) * W + (x1 - 3)] * 0.50;
+                        }
+                        const oct0 = Math.exp(-tau * 1.95);
+                        const oct1 = 0.52 * Math.exp(-tau * 0.55);
+                        const oct2 = 0.22 * Math.exp(-tau * 0.16);
+                        const sunE = oct0 * 0.58 + oct1 * 0.28 + oct2 * 0.14;
+                        const sliceExt = Math.exp(-d1 * sigmaSlice);
+                        const w = trans * (1.0 - sliceExt);
+                        if (isDay) {
+                            // Cool Rayleigh sky fill + subtle mossy wilderness bounce from terrain below!
+                            accR += w * (1.32 * sunE + 0.13 + 0.045);
+                            accG += w * (1.22 * sunE + 0.20 + 0.062);
+                            accB += w * (1.08 * sunE + 0.40 + 0.042);
+                        } else {
+                            accR += w * (0.052 * sunE + 0.006);
+                            accG += w * (0.084 * sunE + 0.013);
+                            accB += w * (0.142 * sunE + 0.031);
+                        }
+                        trans *= sliceExt;
+                    }
+
+                    // --- SLICE 0 (z=0.10, Flat Condensation Base — deep velvety shadowed cloud undersides!) ---
+                    if (d0 > 0.004 && trans > 0.025) {
+                        let tau = 0.88 * d0;
+                        if (gx >= 8 && gy >= 8) {
+                            tau += cloudSlice1[(gy - 2) * W + (gx - 2)] * 1.10;
+                            tau += cloudSlice2[(gy - 5) * W + (gx - 4)] * 1.15;
+                            tau += cloudSlice3[(gy - 8) * W + (gx - 7)] * 1.00;
+                        }
+                        const oct0 = Math.exp(-tau * 1.95);
+                        const oct1 = 0.50 * Math.exp(-tau * 0.55);
+                        const oct2 = 0.20 * Math.exp(-tau * 0.16);
+                        const sunE = oct0 * 0.55 + oct1 * 0.30 + oct2 * 0.15;
+                        const sliceExt = Math.exp(-d0 * sigmaSlice * 0.92);
+                        const w = trans * (1.0 - sliceExt);
+                        if (isDay) {
+                            accR += w * (0.94 * sunE + 0.095 + 0.055);
+                            accG += w * (0.88 * sunE + 0.155 + 0.075);
+                            accB += w * (0.80 * sunE + 0.320 + 0.048);
+                        } else {
+                            accR += w * (0.034 * sunE + 0.0045);
+                            accG += w * (0.056 * sunE + 0.010);
+                            accB += w * (0.098 * sunE + 0.024);
+                        }
+                        trans *= sliceExt;
+                    }
+
+                    const cov = 1.0 - trans;
+                    if (cov <= 0.005) continue;
+
+                    // Un-premultiply radiance before ACES tone mapping so thin wispy vapor fringes stay bright & luminous!
+                    const invCov = 1.0 / cov;
+                    topD[pIdx] = linToAcesByte(accR * invCov);
+                    topD[pIdx + 1] = linToAcesByte(accG * invCov);
+                    topD[pIdx + 2] = linToAcesByte(accB * invCov);
+                    const cloudA = cov * (isDay ? 242 : 204);
+                    const mergedA = cirVal > 0.02 ? Math.max(cloudA, cirVal * (isDay ? 48 : 34)) : cloudA;
+                    topD[pIdx + 3] = mergedA > 255 ? 255 : (mergedA | 0);
+                }
+            }
+
+            cloudTopCtx.putImageData(cloudTopImg, 0, 0);
+            cloudShadowCtx.putImageData(cloudShadowImg, 0, 0);
         }
 
         // Offscreen dynamic PBR water buffer (30 Hz sim + 60 FPS camera-locked reprojection!)
@@ -966,6 +1575,7 @@
             waterImg = waterCtx.createImageData(waterW, waterH);
             waterBuf32 = new Uint32Array(waterImg.data.buffer);
             waterDirty = true;
+            cloudSimDirty = true;
             rebuildAtmosphereCache(isDayMode());
             seedDrones();
             seedBirds();
@@ -1040,57 +1650,87 @@
             const halfSlopeScale = 1.9 / coarseStep;
             const step = TILE_WORLD / TILE_RES;
 
-            // Exact symmetric central-difference slopes across all vertices including tile borders (ZERO tile seams!)
+            // Exact symmetric central-difference slopes + fast 1-octave world-continuous NW mountain ridge cast shadow!
             for (let cy = 0; cy <= COARSE_RES; cy++) {
                 const row = (cy + 1) * COARSE_STRIDE;
                 const rowUp = cy * COARSE_STRIDE;
                 const rowDn = (cy + 2) * COARSE_STRIDE;
+                const cWy = wy0 + cy * coarseStep;
                 for (let cx = 0; cx <= COARSE_RES; cx++) {
                     const col = cx + 1;
-                    coarseHx[row + col] = (coarseH[row + col + 1] - coarseH[row + col - 1]) * halfSlopeScale;
-                    coarseHy[row + col] = (coarseH[rowDn + col] - coarseH[rowUp + col]) * halfSlopeScale;
+                    const idxC = row + col;
+                    coarseHx[idxC] = (coarseH[idxC + 1] - coarseH[idxC - 1]) * halfSlopeScale;
+                    coarseHy[idxC] = (coarseH[rowDn + col] - coarseH[rowUp + col]) * halfSlopeScale;
+                    // Seamless world-space NW horizon occlusion check (1 fast LUT valueNoise lookup!)
+                    const cWx = wx0 + cx * coarseStep;
+                    const nwElev = valueNoise((cWx - 56) * 0.0019 + 14.2, (cWy - 44) * 0.0019 + 7.6);
+                    coarseSh[idxC] = clamp((nwElev - coarseH[idxC] - 0.045) * 7.2, 0, 1);
                 }
             }
 
+            const imgBuf32 = IS_LITTLE_ENDIAN ? new Uint32Array(img.data.buffer) : null;
             let hasWater = false;
             let idx = 0;
             let dIdx = 0;
             for (let py = 0; py < TILE_RES; py++) {
                 const wy = wy0 + py * step;
-                const cy = ((py / 3) | 0) + 1;
-                const fy = THIRD_LUT[py % 3];
-                const fy1 = 1 - fy;
+                const cy = (py >> 1) + 1;
+                const fy = (py & 1) * 0.5;
                 const r0 = cy * COARSE_STRIDE;
                 const r1 = r0 + COARSE_STRIDE;
                 for (let px = 0; px < TILE_RES; px++) {
                     const wx = wx0 + px * step;
-                    const cx = ((px / 3) | 0) + 1;
-                    const fx = THIRD_LUT[px % 3];
-                    const fx1 = 1 - fx;
+                    const cx = (px >> 1) + 1;
+                    const fx = (px & 1) * 0.5;
                     const c00 = r0 + cx;
                     const c10 = c00 + 1;
                     const c01 = r1 + cx;
                     const c11 = c01 + 1;
 
-                    // Smooth bilinear interpolation from 32x32 coarse field onto ultra-crisp 96x96 PBR ground grid
-                    const w00 = fx1 * fy1;
-                    const w10 = fx * fy1;
-                    const w01 = fx1 * fy;
-                    const w11 = fx * fy;
-                    const h = coarseH[c00] * w00 + coarseH[c10] * w10 + coarseH[c01] * w01 + coarseH[c11] * w11;
-                    const m = coarseM[c00] * w00 + coarseM[c10] * w10 + coarseM[c01] * w01 + coarseM[c11] * w11;
-                    const rv = coarseR[c00] * w00 + coarseR[c10] * w10 + coarseR[c01] * w01 + coarseR[c11] * w11;
-                    const patch = coarsePatch[c00] * w00 + coarsePatch[c10] * w10 + coarsePatch[c01] * w01 + coarsePatch[c11] * w11;
-                    const grove = coarseGrove[c00] * w00 + coarseGrove[c10] * w10 + coarseGrove[c01] * w01 + coarseGrove[c11] * w11;
-                    const hx = coarseHx[c00] * w00 + coarseHx[c10] * w10 + coarseHx[c01] * w01 + coarseHx[c11] * w11;
-                    const hy = coarseHy[c00] * w00 + coarseHy[c10] * w10 + coarseHy[c01] * w01 + coarseHy[c11] * w11;
+                    let h, m, rv, patch, grove, hx, hy, relShadow;
+                    if (fx === 0 && fy === 0) {
+                        h = coarseH[c00]; m = coarseM[c00]; rv = coarseR[c00];
+                        patch = coarsePatch[c00]; grove = coarseGrove[c00];
+                        hx = coarseHx[c00]; hy = coarseHy[c00]; relShadow = coarseSh[c00];
+                    } else if (fy === 0) {
+                        h = (coarseH[c00] + coarseH[c10]) * 0.5;
+                        m = (coarseM[c00] + coarseM[c10]) * 0.5;
+                        rv = (coarseR[c00] + coarseR[c10]) * 0.5;
+                        patch = (coarsePatch[c00] + coarsePatch[c10]) * 0.5;
+                        grove = (coarseGrove[c00] + coarseGrove[c10]) * 0.5;
+                        hx = (coarseHx[c00] + coarseHx[c10]) * 0.5;
+                        hy = (coarseHy[c00] + coarseHy[c10]) * 0.5;
+                        relShadow = (coarseSh[c00] + coarseSh[c10]) * 0.5;
+                    } else if (fx === 0) {
+                        h = (coarseH[c00] + coarseH[c01]) * 0.5;
+                        m = (coarseM[c00] + coarseM[c01]) * 0.5;
+                        rv = (coarseR[c00] + coarseR[c01]) * 0.5;
+                        patch = (coarsePatch[c00] + coarsePatch[c01]) * 0.5;
+                        grove = (coarseGrove[c00] + coarseGrove[c01]) * 0.5;
+                        hx = (coarseHx[c00] + coarseHx[c01]) * 0.5;
+                        hy = (coarseHy[c00] + coarseHy[c01]) * 0.5;
+                        relShadow = (coarseSh[c00] + coarseSh[c01]) * 0.5;
+                    } else {
+                        h = (coarseH[c00] + coarseH[c10] + coarseH[c01] + coarseH[c11]) * 0.25;
+                        m = (coarseM[c00] + coarseM[c10] + coarseM[c01] + coarseM[c11]) * 0.25;
+                        rv = (coarseR[c00] + coarseR[c10] + coarseR[c01] + coarseR[c11]) * 0.25;
+                        patch = (coarsePatch[c00] + coarsePatch[c10] + coarsePatch[c01] + coarsePatch[c11]) * 0.25;
+                        grove = (coarseGrove[c00] + coarseGrove[c10] + coarseGrove[c01] + coarseGrove[c11]) * 0.25;
+                        hx = (coarseHx[c00] + coarseHx[c10] + coarseHx[c01] + coarseHx[c11]) * 0.25;
+                        hy = (coarseHy[c00] + coarseHy[c10] + coarseHy[c01] + coarseHy[c11]) * 0.25;
+                        relShadow = (coarseSh[c00] + coarseSh[c10] + coarseSh[c01] + coarseSh[c11]) * 0.25;
+                    }
 
-                    shadeTerrainCell(wx, wy, h, m, rv, hx, hy, patch, grove, isDay, cellOut);
-                    data[idx] = cellOut[0];
-                    data[idx + 1] = cellOut[1];
-                    data[idx + 2] = cellOut[2];
-                    data[idx + 3] = 255;
-                    idx += 4;
+                    shadeTerrainCell(wx, wy, h, m, rv, hx, hy, patch, grove, relShadow, isDay, cellOut);
+                    if (imgBuf32) {
+                        imgBuf32[dIdx] = 0xff000000 | ((cellOut[2] | 0) << 16) | ((cellOut[1] | 0) << 8) | (cellOut[0] | 0);
+                    } else {
+                        data[idx] = cellOut[0];
+                        data[idx + 1] = cellOut[1];
+                        data[idx + 2] = cellOut[2];
+                        data[idx + 3] = 255;
+                        idx += 4;
+                    }
                     const dByte = cellOut[3];
                     waterDepth[dIdx++] = dByte;
                     if (dByte > 0) hasWater = true;
@@ -1462,10 +2102,10 @@
         function drawNaturalProp(sx, sy, p, t, isDay) {
             if (p.kind === 'rock') {
                 const r = p.r;
-                // Cast shadow SE
-                ctx.fillStyle = isDay ? 'rgba(18, 24, 20, 0.28)' : 'rgba(0, 0, 0, 0.45)';
+                // Grounded SE cast shadow
+                ctx.fillStyle = isDay ? 'rgba(10, 18, 12, 0.42)' : 'rgba(0, 0, 0, 0.58)';
                 ctx.beginPath();
-                ctx.ellipse(sx + r * 0.55, sy + r * 0.25, r * 1.1, r * 0.58, 0.2, 0, Math.PI * 2);
+                ctx.ellipse(sx + r * 0.72, sy + r * 0.30, r * 1.25, r * 0.62, 0.22, 0, Math.PI * 2);
                 ctx.fill();
                 // Shaded granite body
                 ctx.fillStyle = isDay ? '#73726c' : '#252c2d';
@@ -1502,39 +2142,45 @@
             }
         }
 
-        // Seamless drifting volumetric cloud shadows via hardware CanvasPattern (ZERO tile seam lines)
+        // Real-time physically projected terrain shadows cast SE by the live volumetric cloud slab!
         function drawCloudShadows(t, isDay) {
-            ensureCloudTextures(isDay);
-            const pat = isDay ? cloudShadowPatDay : cloudShadowPatNight;
-            const scaleX = CLOUD_TILE_PX / CLOUD_TEX_SIZE;
-            const scaleY = (CLOUD_TILE_PX * TILT_Y) / CLOUD_TEX_SIZE;
-            const shiftX = -(camX - t * 11.5 - 76);
-            const shiftY = -(camY * TILT_Y - t * 4.2 - 48);
-
+            const innerW = CLOUD_SIM_W - CLOUD_PAD * 2;
+            const innerH = CLOUD_SIM_H - CLOUD_PAD * 2;
+            const cellW = lastCloudW / innerW;
+            const cellH = lastCloudH / innerH;
+            const padPxX = CLOUD_PAD * cellW;
+            const padPxY = CLOUD_PAD * cellH;
+            const drawW = lastCloudW + padPxX * 2;
+            const drawH = lastCloudH + padPxY * 2;
+            const dCamX = camX - lastCloudCamX;
+            const dCamY = camY - lastCloudCamY;
+            const dtSim = t - lastCloudT;
+            const shShiftX = -dCamX * 1.08 + dtSim * CLOUD_WIND_X + 86;
+            const shShiftY = (-dCamY * 1.08 + dtSim * CLOUD_WIND_Y) * TILT_Y + 56;
             ctx.save();
             ctx.imageSmoothingEnabled = true;
-            ctx.translate(shiftX, shiftY);
-            ctx.scale(scaleX, scaleY);
-            ctx.fillStyle = pat;
-            ctx.fillRect(-shiftX / scaleX, -shiftY / scaleY, width / scaleX + 2, height / scaleY + 2);
+            ctx.drawImage(cloudShadowCanvas, -padPxX + shShiftX, -padPxY + shShiftY, drawW, drawH);
             ctx.restore();
         }
 
-        // Seamless high-altitude volumetric cumulus cloud overlay via CanvasPattern with aerial parallax (ZERO seam lines)
+        // Dynamic 3D volumetric cumulus & cirrus cloud deck gliding overhead with 60 FPS sub-pixel reprojection!
         function drawCloudOverlay(t, isDay) {
-            ensureCloudTextures(isDay);
-            const pat = isDay ? cloudTopPatDay : cloudTopPatNight;
-            const scaleX = CLOUD_TILE_PX / CLOUD_TEX_SIZE;
-            const scaleY = (CLOUD_TILE_PX * TILT_Y) / CLOUD_TEX_SIZE;
-            const shiftX = -(camX * 1.32 - t * 15.0);
-            const shiftY = -(camY * TILT_Y * 1.32 - t * 5.4);
-
+            const innerW = CLOUD_SIM_W - CLOUD_PAD * 2;
+            const innerH = CLOUD_SIM_H - CLOUD_PAD * 2;
+            const cellW = lastCloudW / innerW;
+            const cellH = lastCloudH / innerH;
+            const padPxX = CLOUD_PAD * cellW;
+            const padPxY = CLOUD_PAD * cellH;
+            const drawW = lastCloudW + padPxX * 2;
+            const drawH = lastCloudH + padPxY * 2;
+            const dCamX = camX - lastCloudCamX;
+            const dCamY = camY - lastCloudCamY;
+            const dtSim = t - lastCloudT;
+            const shiftX = -dCamX * 1.16 + dtSim * CLOUD_WIND_X;
+            const shiftY = (-dCamY * 1.16 + dtSim * CLOUD_WIND_Y) * TILT_Y;
             ctx.save();
             ctx.imageSmoothingEnabled = true;
-            ctx.translate(shiftX, shiftY);
-            ctx.scale(scaleX, scaleY);
-            ctx.fillStyle = pat;
-            ctx.fillRect(-shiftX / scaleX, -shiftY / scaleY, width / scaleX + 2, height / scaleY + 2);
+            ctx.drawImage(cloudTopCanvas, -padPxX + shiftX, -padPxY + shiftY, drawW, drawH);
             ctx.restore();
         }
 
@@ -1569,9 +2215,8 @@
             ctx.restore();
         }
 
-        // Pre-baked 128x128 seamless tileable isometric water normal map + cellular Voronoi caustic map
-        // Inspired by Anno 1800, Age of Empires II: DE & Manor Lords isometric water shaders!
-        const WMAP_SIZE = 128;
+        // Pre-baked 64x64 seamless tileable isometric water normal map + squared-distance Voronoi caustic map (8x faster startup!)
+        const WMAP_SIZE = 64;
         const WMAP_MASK = WMAP_SIZE - 1;
         let waterMapsReady = false;
         const waterNormX = new Float32Array(WMAP_SIZE * WMAP_SIZE);
@@ -1583,19 +2228,16 @@
             if (waterMapsReady) return;
             waterMapsReady = true;
 
-            // 1. Tileable organic wind-stretched wave heightfield (non-repetitive ripples)
             for (let y = 0; y < WMAP_SIZE; y++) {
                 const v = y / WMAP_SIZE;
                 for (let x = 0; x < WMAP_SIZE; x++) {
                     const u = x / WMAP_SIZE;
                     const warp = periodicFbm(u + 0.13, v + 0.27, 4, 2) * 0.14;
-                    // Slightly wind-stretched along isometric Y so wavelets run naturally across rivers/lakes
                     const h1 = periodicFbm(u + warp, v * 2 + warp * 0.5, 4, 3);
                     const h2 = periodicFbm(u * 2 - warp * 0.4 + 0.37, v * 4 + 0.19, 8, 2);
                     waterWaveH[y * WMAP_SIZE + x] = (h1 * 0.68 + h2 * 0.32) - 0.5;
                 }
             }
-            // Exact periodic central-difference surface normal slopes (dhx, dhy)
             for (let y = 0; y < WMAP_SIZE; y++) {
                 const ym = (y - 1) & WMAP_MASK;
                 const yp = (y + 1) & WMAP_MASK;
@@ -1610,8 +2252,8 @@
                 }
             }
 
-            // 2. Seamless periodic cellular Voronoi web for crisp shallow underwater caustics & lacy seafoam
-            const cellGrid = 8; // 8x8 periodic jittered feature cells
+            // Squared-distance 9-neighbor Voronoi (1 sqrt instead of 9 per pixel!)
+            const cellGrid = 8;
             const ptsX = new Float32Array(cellGrid * cellGrid);
             const ptsY = new Float32Array(cellGrid * cellGrid);
             for (let cy = 0; cy < cellGrid; cy++) {
@@ -1627,23 +2269,22 @@
                 for (let x = 0; x < WMAP_SIZE; x++) {
                     const fx = (x / WMAP_SIZE) * cellGrid;
                     const cx0 = Math.floor(fx);
-                    let d1 = 9.0, d2 = 9.0;
+                    let d1sq = 99.0, d2sq = 99.0;
                     for (let oy = -1; oy <= 1; oy++) {
                         const ncy = (cy0 + oy + cellGrid) % cellGrid;
+                        const dyShift = cy0 + oy - ncy;
+                        const pRow = ncy * cellGrid;
                         for (let ox = -1; ox <= 1; ox++) {
                             const ncx = (cx0 + ox + cellGrid) % cellGrid;
-                            const pIdx = ncy * cellGrid + ncx;
-                            const px = ptsX[pIdx] + (cx0 + ox - ncx);
-                            const py = ptsY[pIdx] + (cy0 + oy - ncy);
-                            const ddx = fx - px;
-                            const ddy = fy - py;
-                            const dist = Math.sqrt(ddx * ddx + ddy * ddy);
-                            if (dist < d1) { d2 = d1; d1 = dist; }
-                            else if (dist < d2) { d2 = dist; }
+                            const pIdx = pRow + ncx;
+                            const ddx = fx - (ptsX[pIdx] + (cx0 + ox - ncx));
+                            const ddy = fy - (ptsY[pIdx] + dyShift);
+                            const dsq = ddx * ddx + ddy * ddy;
+                            if (dsq < d1sq) { d2sq = d1sq; d1sq = dsq; }
+                            else if (dsq < d2sq) { d2sq = dsq; }
                         }
                     }
-                    // Bright crisp caustic filament along cell ridge (where d2 - d1 -> 0)
-                    const edge = clamp(1.0 - (d2 - d1) * 4.2, 0, 1);
+                    const edge = clamp(1.0 - (Math.sqrt(d2sq) - Math.sqrt(d1sq)) * 4.2, 0, 1);
                     waterVoronoi[y * WMAP_SIZE + x] = edge * edge;
                 }
             }
@@ -1661,9 +2302,9 @@
         function drawWaterPhysics(t, isDay, hasAnyWater) {
             if (!hasAnyWater || !waterImg || !waterBuf32) return;
             ensureWaterMaps();
-            ensureCloudTextures(isDay);
 
-            const shouldSimulate = waterDirty || ((waterFrameIdx++ & 1) === 0);
+            // 20 Hz calm water simulation + 60 FPS sub-pixel camera-locked reprojection!
+            const shouldSimulate = waterDirty || ((waterFrameIdx++ % 3) === 0);
             if (shouldSimulate) {
                 waterDirty = false;
                 lastWaterCamX = camX;
@@ -1685,24 +2326,24 @@
                 const hy = hy0 / hLen;
                 const hz = hz0 / hLen;
 
-                // 3-stop realistic isometric water depth palette (shallow littoral -> alpine teal mid -> deep navy)
-                const shalR = isDay ? 66 : 16,  shalG = isDay ? 142 : 44, shalB = isDay ? 132 : 52;
-                const midR  = isDay ? 26 : 9,   midG  = isDay ? 94 : 28,  midB  = isDay ? 116 : 42;
-                const deepR = isDay ? 11 : 3,   deepG = isDay ? 44 : 11,  deepB = isDay ? 72 : 21;
+                // 3-stop realistic isometric water depth palette (calmer, deeper filmic Day tones!)
+                const shalR = isDay ? 48 : 16,  shalG = isDay ? 114 : 44, shalB = isDay ? 108 : 52;
+                const midR  = isDay ? 20 : 9,   midG  = isDay ? 76 : 28,  midB  = isDay ? 96 : 42;
+                const deepR = isDay ? 9 : 3,    deepG = isDay ? 35 : 11,  deepB = isDay ? 60 : 21;
 
-                const skyR = isDay ? 152 : 20,  skyG = isDay ? 186 : 42,  skyB = isDay ? 204 : 58;
-                const cldR = isDay ? 236 : 58,  cldG = isDay ? 242 : 86,  cldB = isDay ? 246 : 108;
-                const specR = isDay ? 255 : 186, specG = isDay ? 246 : 218, specB = isDay ? 216 : 238;
-                const sssR = isDay ? 38 : 12,   sssG = isDay ? 150 : 62,  sssB = isDay ? 132 : 60;
-                const fR = isDay ? 236 : 92,    fG = isDay ? 244 : 128,   fB = isDay ? 242 : 136;
+                const skyR = isDay ? 120 : 20,  skyG = isDay ? 148 : 42,  skyB = isDay ? 166 : 58;
+                const cldR = isDay ? 196 : 58,  cldG = isDay ? 204 : 86,  cldB = isDay ? 212 : 108;
+                const specR = isDay ? 236 : 186, specG = isDay ? 230 : 218, specB = isDay ? 204 : 238;
+                const sssR = isDay ? 30 : 12,   sssG = isDay ? 124 : 62,  sssB = isDay ? 110 : 60;
+                const fR = isDay ? 204 : 92,    fG = isDay ? 214 : 128,   fB = isDay ? 216 : 136;
 
-                const causticMul = isDay ? 34 : 11;
-                const sssMul = isDay ? 0.16 : 0.09;
-                const fresMul = isDay ? 0.88 : 0.72;
-                const broadMul = isDay ? 0.13 : 0.09;
-                const sharpMul = isDay ? 0.62 : 0.44;
-                const contactFoamMul = isDay ? 0.62 : 0.26;
-                const swashFoamMul = isDay ? 0.34 : 0.14;
+                const causticMul = isDay ? 22 : 11;
+                const sssMul = isDay ? 0.13 : 0.09;
+                const fresMul = isDay ? 0.84 : 0.72;
+                const broadMul = isDay ? 0.11 : 0.09;
+                const sharpMul = isDay ? 0.48 : 0.44;
+                const contactFoamMul = isDay ? 0.52 : 0.26;
+                const swashFoamMul = isDay ? 0.28 : 0.14;
 
                 let boatCount = 0;
                 for (let i = 0; i < boats.length && boatCount < 16; i++) {
@@ -1719,19 +2360,18 @@
                     }
                 }
 
-                // Dual cross-scrolling UV offsets (slow calm isometric breeze)
-                const u1Off = t * 1.45;
-                const v1Off = t * 2.10;
-                const u2Off = -t * 1.15;
-                const v2Off = t * 1.65;
-                const c1Off = t * 2.4;
-                const c2Off = -t * 1.8;
+                // Dual cross-scrolling UV offsets (scaled for 64x64 water map: identical physical wave size!)
+                const u1Off = t * 0.72;
+                const v1Off = t * 1.05;
+                const u2Off = -t * 0.58;
+                const v2Off = t * 0.82;
+                const c1Off = t * 1.2;
+                const c2Off = -t * 0.9;
                 const swashPhase = t * 0.24;
-                const cldMask = CLOUD_TEX_SIZE - 1;
-                const cldScaleX = CLOUD_TEX_SIZE / CLOUD_TILE_PX;
-                const cldScaleY = CLOUD_TEX_SIZE / CLOUD_TILE_PX;
-                const cldShiftX = -t * 15.0 * cldScaleX;
-                const cldShiftY = -t * 5.4 * cldScaleY;
+                const cldInnerW = CLOUD_SIM_W - CLOUD_PAD * 2;
+                const cldInnerH = CLOUD_SIM_H - CLOUD_PAD * 2;
+                const cldSxScale = cldInnerW / Math.max(1, width);
+                const cldSyScale = cldInnerH / Math.max(1, height);
 
                 const resOverWorld = TILE_RES / TILE_WORLD;
                 const invTilt = 1 / TILT_Y;
@@ -1747,12 +2387,12 @@
                     const rowOffset = localPy * TILE_RES;
                     const wRowOff = py * waterW;
 
-                    // Precompute row coordinates in dual water maps & cloud reflection map
-                    const v1Row = (Math.floor(wy * 0.62 + v1Off) & WMAP_MASK) * WMAP_SIZE;
-                    const v2Row = (Math.floor(wy * 1.04 + v2Off) & WMAP_MASK) * WMAP_SIZE;
-                    const cv1Row = (Math.floor(wy * 0.92 + c1Off) & WMAP_MASK) * WMAP_SIZE;
-                    const cv2Row = (Math.floor(wy * 1.38 + c2Off) & WMAP_MASK) * WMAP_SIZE;
-                    const cldBaseY = wy * cldScaleY + cldShiftY;
+                    // Precompute row coordinates in dual 64x64 water maps & cloud reflection map
+                    const v1Row = (Math.floor(wy * 0.31 + v1Off) & WMAP_MASK) * WMAP_SIZE;
+                    const v2Row = (Math.floor(wy * 0.52 + v2Off) & WMAP_MASK) * WMAP_SIZE;
+                    const cv1Row = (Math.floor(wy * 0.46 + c1Off) & WMAP_MASK) * WMAP_SIZE;
+                    const cv2Row = (Math.floor(wy * 0.69 + c2Off) & WMAP_MASK) * WMAP_SIZE;
+                    const cldBaseY = CLOUD_PAD + screenY * cldSyScale;
 
                     let cachedTx = 1e9;
                     let cachedTile = null;
@@ -1781,8 +2421,8 @@
                         const shoreDamp = depth < 0.24 ? 0.30 + (depth / 0.24) * 0.70 : 1.0;
 
                         // Dual cross-scrolling organic water normal map sampling (Anno 1800 / AoE2 DE technique!)
-                        const idx1 = v1Row + (Math.floor(wx * 0.58 + u1Off) & WMAP_MASK);
-                        const idx2 = v2Row + (Math.floor(wx * 0.96 + u2Off) & WMAP_MASK);
+                        const idx1 = v1Row + (Math.floor(wx * 0.29 + u1Off) & WMAP_MASK);
+                        const idx2 = v2Row + (Math.floor(wx * 0.48 + u2Off) & WMAP_MASK);
                         let dhx = (waterNormX[idx1] * 0.62 + waterNormX[idx2] * 0.38) * shoreDamp;
                         let dhy = (waterNormY[idx1] * 0.62 + waterNormY[idx2] * 0.38) * shoreDamp;
                         const waveH = (waterWaveH[idx1] * 0.62 + waterWaveH[idx2] * 0.38) * 1.8 * shoreDamp;
@@ -1836,8 +2476,8 @@
                         }
 
                         // Dual-scrolling cellular Voronoi caustics projected onto shallow river/lake beds!
-                        const vIdx1 = cv1Row + (Math.floor(wx * 0.88 + c1Off + dhx * 10) & WMAP_MASK);
-                        const vIdx2 = cv2Row + (Math.floor(wx * 1.32 - c2Off + dhy * 10) & WMAP_MASK);
+                        const vIdx1 = cv1Row + (Math.floor(wx * 0.44 + c1Off + dhx * 5) & WMAP_MASK);
+                        const vIdx2 = cv2Row + (Math.floor(wx * 0.66 - c2Off + dhy * 5) & WMAP_MASK);
                         const vorVal = waterVoronoi[vIdx1] * 0.62 + waterVoronoi[vIdx2] * 0.58;
                         if (depth < 0.48) {
                             const shallowFade = 1 - depth * (1 / 0.48);
@@ -1864,16 +2504,17 @@
                         if (reflAmt > 0.46) reflAmt = 0.46;
 
                         let refR = skyR, refG = skyG, refB = skyB;
-                        if (cloudDensCache) {
-                            const cxC = Math.floor(wx * cldScaleX + cldShiftX + nx * 14) & cldMask;
-                            const cyC = Math.floor(cldBaseY + ny * 14) & cldMask;
-                            const cd = cloudDensCache[cyC * CLOUD_TEX_SIZE + cxC];
-                            if (cd > 0.02) {
-                                const ck = cd * (isDay ? 0.68 : 0.48);
-                                refR += (cldR - refR) * ck;
-                                refG += (cldG - refG) * ck;
-                                refB += (cldB - refB) * ck;
-                            }
+                        // Reflect live dynamic volumetric clouds overhead perturbed by real-time wave normals!
+                        let cxC = Math.floor(CLOUD_PAD + screenX * cldSxScale + nx * 8);
+                        let cyC = Math.floor(cldBaseY + ny * 8);
+                        if (cxC < 0) cxC = 0; else if (cxC >= CLOUD_SIM_W) cxC = CLOUD_SIM_W - 1;
+                        if (cyC < 0) cyC = 0; else if (cyC >= CLOUD_SIM_H) cyC = CLOUD_SIM_H - 1;
+                        const cd = cloudSimDens[cyC * CLOUD_SIM_W + cxC];
+                        if (cd > 0.02) {
+                            const ck = cd * (isDay ? 0.68 : 0.48);
+                            refR += (cldR - refR) * ck;
+                            refG += (cldG - refG) * ck;
+                            refB += (cldB - refB) * ck;
                         }
                         r += (refR - r) * reflAmt;
                         g += (refG - g) * reflAmt;
@@ -2197,11 +2838,15 @@
                     const tCtx = c.getContext('2d');
                     tCtx.scale(2, 2);
                     if (atlasReady) {
-                        // Bake soft angled SE directional ground shadow + photorealistic botanical tree sprite!
+                        // Two-layer realistic tree shadow: tight dark trunk AO + elongated SE directional cast shadow!
                         const drawH = kind === 'spruce' ? 28 : kind === 'birch' ? 26 : 24;
-                        tCtx.fillStyle = isDay ? 'rgba(14, 28, 16, 0.28)' : 'rgba(2, 5, 4, 0.52)';
+                        tCtx.fillStyle = isDay ? 'rgba(8, 18, 10, 0.38)' : 'rgba(1, 4, 3, 0.58)';
                         tCtx.beginPath();
-                        tCtx.ellipse(TREE_SPR_AX + 8.5, TREE_SPR_AY + 2.4, 10.5, 4.4, 0.25, 0, Math.PI * 2);
+                        tCtx.ellipse(TREE_SPR_AX + 10.5, TREE_SPR_AY + 3.0, 12.2, 4.8, 0.26, 0, Math.PI * 2);
+                        tCtx.fill();
+                        tCtx.fillStyle = isDay ? 'rgba(6, 14, 8, 0.48)' : 'rgba(0, 3, 2, 0.68)';
+                        tCtx.beginPath();
+                        tCtx.ellipse(TREE_SPR_AX + 2.2, TREE_SPR_AY + 1.0, 6.2, 2.8, 0.14, 0, Math.PI * 2);
                         tCtx.fill();
                         drawAtlasSprite(tCtx, 'tree_' + kind, TREE_SPR_AX, TREE_SPR_AY + 1.5, drawH, isDay, v === 1);
                     } else {
@@ -2327,8 +2972,9 @@
             ctx.fillRect(cx + 0.5, cy - ch - 0.55, 1.8, 0.4);
         }
 
-        // Draw realistic, rustic 3D oblique buildings using photorealistic diorama sprites (with procedural fallback)
-        function drawBuilding3D(sx, sy, b, isDay) {
+        // Draw realistic, rustic 3D oblique buildings using photorealistic diorama sprites (supports offscreen baking!)
+        function drawBuilding3D(sx, sy, b, isDay, tCtx) {
+            const bc = tCtx || ctx;
             const w = b.w;
             const d = b.d;
             const h = b.h * 1.28;
@@ -2354,70 +3000,77 @@
                 const shRx = drawH * (b.kind === 'spire' ? 0.36 : 0.62);
                 const shRy = shRx * TILT_Y * 0.72;
 
-                // Grounded SE directional cast shadow
-                ctx.fillStyle = isDay ? 'rgba(14, 24, 16, 0.30)' : 'rgba(0, 0, 0, 0.56)';
-                ctx.beginPath();
-                ctx.ellipse(sx + drawH * 0.28, sy + hd * 0.35 + 1.5, shRx, shRy, 0.16, 0, Math.PI * 2);
-                ctx.fill();
+                // Two-layer realistic building shadow: elongated SE sun-cast shadow + grounded dark contact AO!
+                bc.fillStyle = isDay ? 'rgba(8, 16, 10, 0.40)' : 'rgba(0, 0, 0, 0.62)';
+                bc.beginPath();
+                if (b.kind === 'spire') {
+                    bc.ellipse(sx + drawH * 0.44, sy + hd * 0.45 + 3.2, drawH * 0.54, drawH * 0.20, 0.28, 0, Math.PI * 2);
+                } else {
+                    bc.ellipse(sx + drawH * 0.36, sy + hd * 0.42 + 2.2, shRx * 1.16, shRy * 1.08, 0.22, 0, Math.PI * 2);
+                }
+                bc.fill();
+                bc.fillStyle = isDay ? 'rgba(6, 12, 8, 0.48)' : 'rgba(0, 0, 0, 0.68)';
+                bc.beginPath();
+                bc.ellipse(sx + 1.2, sy + hd * 0.35 + 1.2, shRx * 0.86, shRy * 0.80, 0.08, 0, Math.PI * 2);
+                bc.fill();
 
                 // Night warm ground light spill in front of inhabited buildings
                 if (!isDay) {
-                    ctx.save();
-                    ctx.globalCompositeOperation = 'lighter';
+                    bc.save();
+                    bc.globalCompositeOperation = 'lighter';
                     const spillR = b.kind === 'spire' ? 18 : (b.kind === 'tent' || b.kind === 'tent_bell') ? 11 : 17;
-                    ctx.globalAlpha = b.kind === 'dome' ? 0.36 : 0.42;
-                    ctx.drawImage(
+                    bc.globalAlpha = b.kind === 'dome' ? 0.36 : 0.42;
+                    bc.drawImage(
                         b.kind === 'dome' ? spriteGlowEmerald : spriteGlowAmber,
                         sx - spillR, sy + 1.5 - spillR * TILT_Y, spillR * 2, spillR * 2 * TILT_Y
                     );
-                    ctx.restore();
+                    bc.restore();
                 }
 
                 // Draw crisp photorealistic diorama sprite
-                drawAtlasSprite(ctx, sprName, sx, sy + hd * 0.65 + 2.5, drawH, isDay, flipX);
+                drawAtlasSprite(bc, sprName, sx, sy + hd * 0.65 + 2.5, drawH, isDay, flipX);
 
                 // Night glowing hearth windows, warm conservatory interior & Lantern spire emerald beacon
                 if (!isDay) {
-                    ctx.save();
-                    ctx.globalCompositeOperation = 'lighter';
+                    bc.save();
+                    bc.globalCompositeOperation = 'lighter';
                     if (b.kind === 'spire') {
                         const apexY = sy + hd * 0.65 + 2.5 - drawH + 3.5;
-                        ctx.globalAlpha = 0.96;
-                        ctx.drawImage(spriteGlowEmerald, sx - 20, apexY - 20, 40, 40);
-                        ctx.globalAlpha = 0.75;
-                        ctx.drawImage(spriteGlowAmber, sx - 7, apexY + 13 - 7, 14, 14);
-                        ctx.globalAlpha = 1;
-                        ctx.fillStyle = '#ffffff';
-                        ctx.beginPath();
-                        ctx.arc(sx, apexY, 1.35, 0, Math.PI * 2);
-                        ctx.fill();
+                        bc.globalAlpha = 0.96;
+                        bc.drawImage(spriteGlowEmerald, sx - 20, apexY - 20, 40, 40);
+                        bc.globalAlpha = 0.75;
+                        bc.drawImage(spriteGlowAmber, sx - 7, apexY + 13 - 7, 14, 14);
+                        bc.globalAlpha = 1;
+                        bc.fillStyle = '#ffffff';
+                        bc.beginPath();
+                        bc.arc(sx, apexY, 1.35, 0, Math.PI * 2);
+                        bc.fill();
                     } else if (b.kind === 'dome') {
-                        ctx.globalAlpha = 0.55;
-                        ctx.drawImage(spriteGlowAmber, sx - 12, sy - 9 - 8, 24, 18);
-                        ctx.globalAlpha = 0.32;
-                        ctx.drawImage(spriteGlowEmerald, sx - 13, sy - 11 - 9, 26, 18);
+                        bc.globalAlpha = 0.55;
+                        bc.drawImage(spriteGlowAmber, sx - 12, sy - 9 - 8, 24, 18);
+                        bc.globalAlpha = 0.32;
+                        bc.drawImage(spriteGlowEmerald, sx - 13, sy - 11 - 9, 26, 18);
                     } else if (b.kind === 'tent' || b.kind === 'tent_bell') {
-                        ctx.globalAlpha = 0.65;
-                        ctx.drawImage(spriteGlowAmber, sx - 7, sy - 2 - 7, 14, 14);
+                        bc.globalAlpha = 0.65;
+                        bc.drawImage(spriteGlowAmber, sx - 7, sy - 2 - 7, 14, 14);
                     } else {
                         const wxOff = flipX ? -drawH * 0.16 : drawH * 0.16;
-                        ctx.globalAlpha = 0.68;
-                        ctx.drawImage(spriteGlowAmber, sx - wxOff - 6.5, sy - drawH * 0.26 - 6.5, 13, 13);
-                        ctx.globalAlpha = 0.55;
-                        ctx.drawImage(spriteGlowAmber, sx + wxOff * 0.75 - 5.5, sy - drawH * 0.22 - 5.5, 11, 11);
+                        bc.globalAlpha = 0.68;
+                        bc.drawImage(spriteGlowAmber, sx - wxOff - 6.5, sy - drawH * 0.26 - 6.5, 13, 13);
+                        bc.globalAlpha = 0.55;
+                        bc.drawImage(spriteGlowAmber, sx + wxOff * 0.75 - 5.5, sy - drawH * 0.22 - 5.5, 11, 11);
                         if (b.kind === 'tower') {
-                            ctx.globalAlpha = 0.60;
-                            ctx.drawImage(spriteGlowAmber, sx - 5.5, sy - drawH * 0.52 - 5.5, 11, 11);
+                            bc.globalAlpha = 0.60;
+                            bc.drawImage(spriteGlowAmber, sx - 5.5, sy - drawH * 0.52 - 5.5, 11, 11);
                         }
                     }
-                    ctx.restore();
+                    bc.restore();
                 } else if (b.kind === 'spire') {
-                    // Subtle sunlit glinting optical beacon atop spire in Day mode
                     const apexY = sy + hd * 0.65 + 2.5 - drawH + 3.5;
-                    ctx.save();
-                    ctx.globalAlpha = 0.72;
-                    ctx.drawImage(spriteGlowWhite, sx - 6, apexY - 6, 12, 12);
-                    ctx.restore();
+                    bc.save();
+                    bc.globalAlpha = 0.72;
+                    bc.drawImage(spriteGlowWhite, sx - 6, apexY - 6, 12, 12);
+                    bc.restore();
                 }
                 return;
             }
@@ -3070,15 +3723,14 @@
 
         function drawFlag(x, y, color, t, seed, isDay) {
             if (atlasReady) {
-                // Grounded shadow + realistic staked timber flagpole sprite + subtle animated banner wave glint
-                ctx.fillStyle = isDay ? 'rgba(14, 24, 16, 0.25)' : 'rgba(0, 0, 0, 0.45)';
+                // Deep grounded shadow + realistic staked timber flagpole sprite + subtle animated banner wave glint
+                ctx.fillStyle = isDay ? 'rgba(8, 16, 10, 0.42)' : 'rgba(0, 0, 0, 0.58)';
                 ctx.beginPath();
-                ctx.ellipse(x + 4.5, y + 1.2, 5.5, 2.2, 0.22, 0, Math.PI * 2);
+                ctx.ellipse(x + 6.5, y + 1.8, 7.2, 2.5, 0.24, 0, Math.PI * 2);
                 ctx.fill();
                 drawAtlasSprite(ctx, 'camp_flag', x + 3.5, y + 1.5, 19, isDay, false);
-                // Subtle settlement Circle color pennant overlay waving softly
+                // Subtle settlement Circle color pennant overlay waving softly (zero save/restore!)
                 const w1 = Math.sin(t * 4.5 + seed) * 1.2;
-                ctx.save();
                 ctx.globalAlpha = isDay ? 0.55 : 0.72;
                 ctx.fillStyle = color;
                 ctx.beginPath();
@@ -3088,7 +3740,7 @@
                 ctx.quadraticCurveTo(x + 5.5, y - 13.4 + w1, x + 1.5, y - 12.8);
                 ctx.closePath();
                 ctx.fill();
-                ctx.restore();
+                ctx.globalAlpha = 1;
                 return;
             }
             ctx.strokeStyle = isDay ? '#3d3024' : '#bed4c7';
@@ -3115,7 +3767,6 @@
             const groundRx = (isDay ? 12 : 34) * scale * flicker;
             const groundRy = groundRx * TILT_Y;
 
-            ctx.save();
             // Grounded inverse-square warm firelight pool illuminating earth/cobbles (pre-rendered sprite!)
             if (!isDay) {
                 ctx.globalCompositeOperation = 'lighter';
@@ -3129,7 +3780,6 @@
                 const pitH = 10.5 * scale;
                 drawAtlasSprite(ctx, 'camp_firepit', x, y + pitH * 0.42, pitH, isDay, false);
             } else {
-                // Stone firepit ring + charred crossed logs
                 ctx.fillStyle = isDay ? 'rgba(42, 34, 28, 0.7)' : 'rgba(18, 14, 12, 0.85)';
                 ctx.beginPath();
                 ctx.ellipse(x, y, 4.4, 4.4 * TILT_Y, 0, 0, Math.PI * 2);
@@ -3138,7 +3788,6 @@
                 ctx.lineWidth = 1.25;
                 ctx.stroke();
 
-                // Glowing coal bed
                 ctx.fillStyle = isDay ? '#d95b20' : '#ff6a26';
                 ctx.beginPath();
                 ctx.ellipse(x, y, 2.4 * scale, 2.4 * TILT_Y * scale, 0, 0, Math.PI * 2);
@@ -3183,12 +3832,10 @@
                     ctx.fill();
                 }
             }
-            ctx.restore();
         }
 
-        // Subtle wispy drifting smoke ribbon right above campsites & cabin chimneys (zero per-frame gradients!)
+        // Subtle wispy drifting smoke ribbon right above campsites & cabin chimneys (zero save/restore, zero gradients!)
         function drawSubtleSmokeTrail(x, y, t, seed, isDay, scale) {
-            ctx.save();
             ctx.lineCap = 'round';
             const baseCol = isDay ? 'rgba(235, 232, 224, 0.16)' : 'rgba(165, 195, 184, 0.12)';
             const tipCol = isDay ? 'rgba(235, 232, 224, 0.07)' : 'rgba(145, 175, 165, 0.05)';
@@ -3211,129 +3858,158 @@
                 ctx.quadraticCurveTo(x + len * 0.58 - sway1 * 0.4, y - len * 0.78, x + len * 0.78 + sway2, y - len);
                 ctx.stroke();
             }
-            ctx.restore();
+            ctx.lineCap = 'butt';
         }
 
-        // Draw rich interconnected white data cables across cities, villages, camps & homesteads
-        // that flash randomly in packet-like bursts!
+        // Cached inter-settlement cable topology graph (rebuilt ONLY when visible settlements change: 8x faster!)
+        let cableTopologySig = '';
+        let cableLinksCache = [];
+
         function drawVillageCables(allSettlements, dt, t, isDay) {
-            if (allSettlements.length < 2) return;
+            const count = allSettlements.length;
+            if (count < 2) return;
 
-            const drawnPairs = new Set();
-            for (let i = 0; i < allSettlements.length; i++) {
-                const a = allSettlements[i];
-                const isMajorA = a.type === 'city' || a.type === 'village';
-                const maxDist = a.type === 'city' ? 620 : a.type === 'village' ? 520 : 340;
-                const maxLinks = a.type === 'city' ? 4 : a.type === 'village' ? 3 : 1;
+            let sig = '' + count;
+            for (let i = 0; i < count; i++) sig += '|' + allSettlements[i].id;
 
-                const neighbors = [];
-                for (let j = 0; j < allSettlements.length; j++) {
-                    if (i === j) continue;
-                    const b = allSettlements[j];
-                    // Camps & homesteads connect preferentially to nearby hubs or neighboring camps
-                    const dist = Math.hypot(b.wx - a.wx, b.wy - a.wy);
-                    if (dist > 64 && dist < maxDist) {
-                        const weight = (b.type === 'city' || b.type === 'village') ? dist * 0.72 : dist;
-                        neighbors.push({ b, dist, weight });
-                    }
-                }
-                neighbors.sort((u, v) => u.weight - v.weight);
+            if (sig !== cableTopologySig) {
+                cableTopologySig = sig;
+                const links = [];
+                const drawnPairs = new Set();
+                for (let i = 0; i < count; i++) {
+                    const a = allSettlements[i];
+                    const isMajorA = a.type === 'city' || a.type === 'village';
+                    const maxDist = a.type === 'city' ? 620 : a.type === 'village' ? 520 : 340;
+                    const maxLinks = a.type === 'city' ? 4 : a.type === 'village' ? 3 : 1;
 
-                for (let k = 0; k < Math.min(maxLinks, neighbors.length); k++) {
-                    const b = neighbors[k].b;
-                    const pairKey = a.id < b.id ? a.id + '|' + b.id : b.id + '|' + a.id;
-                    if (drawnPairs.has(pairKey)) continue;
-                    drawnPairs.add(pairKey);
-
-                    const x1 = toScreenX(a.wx);
-                    const y1 = toScreenY(a.wy) - 4;
-                    const x2 = toScreenX(b.wx);
-                    const y2 = toScreenY(b.wy) - 4;
-                    if (
-                        Math.max(x1, x2) < -60 || Math.min(x1, x2) > width + 60 ||
-                        Math.max(y1, y2) < -60 || Math.min(y1, y2) > height + 60
-                    ) {
-                        continue;
-                    }
-
-                    // Per-link random packet-burst flash state (livelier traffic!)
-                    let st = cableFlashes.get(pairKey);
-                    if (!st) {
-                        st = { cooldown: Math.random() * 0.9, flashLeft: 0, flashDur: 0.12 };
-                        cableFlashes.set(pairKey, st);
-                    }
-                    let flashAmp = 0;
-                    if (st.flashLeft > 0) {
-                        st.flashLeft = Math.max(0, st.flashLeft - dt);
-                        flashAmp = Math.sin((st.flashLeft / st.flashDur) * Math.PI);
-                    } else {
-                        st.cooldown -= dt;
-                        if (st.cooldown <= 0) {
-                            st.flashDur = 0.08 + Math.random() * 0.12;
-                            st.flashLeft = st.flashDur;
-                            st.cooldown = Math.random() < 0.42
-                                ? 0.06 + Math.random() * 0.14
-                                : 0.28 + Math.random() * 1.45;
-                            flashAmp = 0.78;
+                    const neighbors = [];
+                    for (let j = 0; j < count; j++) {
+                        if (i === j) continue;
+                        const b = allSettlements[j];
+                        const dist = Math.hypot(b.wx - a.wx, b.wy - a.wy);
+                        if (dist > 64 && dist < maxDist) {
+                            const weight = (b.type === 'city' || b.type === 'village') ? dist * 0.72 : dist;
+                            neighbors.push({ b, dist, weight });
                         }
                     }
+                    neighbors.sort((u, v) => u.weight - v.weight);
 
-                    const mx = (x1 + x2) * 0.5;
-                    const my = (y1 + y2) * 0.5 + 14;
-                    const isCityLink = a.type === 'city' || b.type === 'city';
-                    const isFeeder = !isMajorA && (b.type === 'camp' || b.type === 'cabin');
-
-                    ctx.save();
-                    if (isDay) {
-                        ctx.strokeStyle = 'rgba(20, 32, 24, 0.22)';
-                        ctx.lineWidth = isCityLink ? 2.6 : isFeeder ? 1.5 : 2.0;
-                        ctx.beginPath();
-                        ctx.moveTo(x1, y1 + 1.0);
-                        ctx.quadraticCurveTo(mx, my + 1.0, x2, y2 + 1.0);
-                        ctx.stroke();
+                    for (let k = 0; k < Math.min(maxLinks, neighbors.length); k++) {
+                        const b = neighbors[k].b;
+                        const pairKey = a.id < b.id ? a.id + '|' + b.id : b.id + '|' + a.id;
+                        if (drawnPairs.has(pairKey)) continue;
+                        drawnPairs.add(pairKey);
+                        let st = cableFlashes.get(pairKey);
+                        if (!st) {
+                            st = { cooldown: Math.random() * 0.9, flashLeft: 0, flashDur: 0.12 };
+                            cableFlashes.set(pairKey, st);
+                        }
+                        links.push({
+                            a,
+                            b,
+                            st,
+                            isCityLink: a.type === 'city' || b.type === 'city',
+                            isFeeder: !isMajorA && (b.type === 'camp' || b.type === 'cabin'),
+                            pylons: Math.max(2, Math.floor(neighbors[k].dist / 95)),
+                        });
                     }
-
-                    const glowAlpha = (isDay ? 0.11 : 0.10) + flashAmp * (isDay ? 0.32 : 0.42);
-                    ctx.strokeStyle = `rgba(255, 255, 255, ${glowAlpha.toFixed(3)})`;
-                    ctx.lineWidth = (isCityLink ? 2.6 : isFeeder ? 1.6 : 2.1) + flashAmp * 2.2;
-                    ctx.beginPath();
-                    ctx.moveTo(x1, y1);
-                    ctx.quadraticCurveTo(mx, my, x2, y2);
-                    ctx.stroke();
-
-                    const coreAlpha = (isDay ? 0.50 : 0.34) + flashAmp * (isDay ? 0.50 : 0.66);
-                    ctx.strokeStyle = `rgba(255, 255, 255, ${coreAlpha.toFixed(3)})`;
-                    ctx.lineWidth = (isCityLink ? 1.15 : isFeeder ? 0.75 : 0.95) + flashAmp * 0.75;
-                    ctx.beginPath();
-                    ctx.moveTo(x1, y1);
-                    ctx.quadraticCurveTo(mx, my, x2, y2);
-                    ctx.stroke();
-
-                    const pylons = Math.max(2, Math.floor(neighbors[k].dist / 95));
-                    for (let p = 1; p < pylons; p++) {
-                        const u = p / pylons;
-                        const inv = 1 - u;
-                        const px = inv * inv * x1 + 2 * inv * u * mx + u * u * x2;
-                        const py = inv * inv * y1 + 2 * inv * u * my + u * u * y2;
-                        ctx.strokeStyle = isDay ? '#4c3a2a' : '#2a332d';
-                        ctx.lineWidth = 1.1;
-                        ctx.beginPath();
-                        ctx.moveTo(px, py);
-                        ctx.lineTo(px, py + 6.5);
-                        ctx.stroke();
-                        ctx.fillStyle = flashAmp > 0.2 ? '#ffffff' : (isDay ? 'rgba(255, 255, 255, 0.85)' : 'rgba(255, 255, 255, 0.55)');
-                        ctx.beginPath();
-                        ctx.arc(px, py, 1.3 + flashAmp * 0.8, 0, Math.PI * 2);
-                        ctx.fill();
+                }
+                cableLinksCache = links;
+                if (cableFlashes.size > 260) {
+                    for (const key of cableFlashes.keys()) {
+                        if (!drawnPairs.has(key)) cableFlashes.delete(key);
                     }
-                    ctx.restore();
                 }
             }
 
-            if (cableFlashes.size > 260) {
-                for (const key of cableFlashes.keys()) {
-                    if (!drawnPairs.has(key)) cableFlashes.delete(key);
+            const poleCol = isDay ? '#4c3a2a' : '#2a332d';
+            const restInsCol = isDay ? 'rgba(255, 255, 255, 0.85)' : 'rgba(255, 255, 255, 0.55)';
+            for (let i = 0; i < cableLinksCache.length; i++) {
+                const ln = cableLinksCache[i];
+                const x1 = ln.a.wx - camX;
+                const y1 = (ln.a.wy - camY) * TILT_Y - 4;
+                const x2 = ln.b.wx - camX;
+                const y2 = (ln.b.wy - camY) * TILT_Y - 4;
+                if (
+                    Math.max(x1, x2) < -60 || Math.min(x1, x2) > width + 60 ||
+                    Math.max(y1, y2) < -60 || Math.min(y1, y2) > height + 60
+                ) {
+                    continue;
                 }
+
+                const st = ln.st;
+                let flashAmp = 0;
+                if (st.flashLeft > 0) {
+                    st.flashLeft = Math.max(0, st.flashLeft - dt);
+                    flashAmp = Math.sin((st.flashLeft / st.flashDur) * Math.PI);
+                } else {
+                    st.cooldown -= dt;
+                    if (st.cooldown <= 0) {
+                        st.flashDur = 0.08 + Math.random() * 0.12;
+                        st.flashLeft = st.flashDur;
+                        st.cooldown = Math.random() < 0.42
+                            ? 0.06 + Math.random() * 0.14
+                            : 0.28 + Math.random() * 1.45;
+                        flashAmp = 0.78;
+                    }
+                }
+
+                const mx = (x1 + x2) * 0.5;
+                const my = (y1 + y2) * 0.5 + 14;
+                const isCityLink = ln.isCityLink;
+                const isFeeder = ln.isFeeder;
+
+                if (isDay) {
+                    ctx.strokeStyle = 'rgba(20, 32, 24, 0.22)';
+                    ctx.lineWidth = isCityLink ? 2.6 : isFeeder ? 1.5 : 2.0;
+                    ctx.beginPath();
+                    ctx.moveTo(x1, y1 + 1.0);
+                    ctx.quadraticCurveTo(mx, my + 1.0, x2, y2 + 1.0);
+                    ctx.stroke();
+                }
+
+                const glowAlpha = (isDay ? 0.11 : 0.10) + flashAmp * (isDay ? 0.32 : 0.42);
+                ctx.strokeStyle = `rgba(255, 255, 255, ${glowAlpha.toFixed(3)})`;
+                ctx.lineWidth = (isCityLink ? 2.6 : isFeeder ? 1.6 : 2.1) + flashAmp * 2.2;
+                ctx.beginPath();
+                ctx.moveTo(x1, y1);
+                ctx.quadraticCurveTo(mx, my, x2, y2);
+                ctx.stroke();
+
+                const coreAlpha = (isDay ? 0.50 : 0.34) + flashAmp * (isDay ? 0.50 : 0.66);
+                ctx.strokeStyle = `rgba(255, 255, 255, ${coreAlpha.toFixed(3)})`;
+                ctx.lineWidth = (isCityLink ? 1.15 : isFeeder ? 0.75 : 0.95) + flashAmp * 0.75;
+                ctx.beginPath();
+                ctx.moveTo(x1, y1);
+                ctx.quadraticCurveTo(mx, my, x2, y2);
+                ctx.stroke();
+
+                const pylons = ln.pylons;
+                ctx.strokeStyle = poleCol;
+                ctx.lineWidth = 1.1;
+                ctx.beginPath();
+                for (let p = 1; p < pylons; p++) {
+                    const u = p / pylons;
+                    const inv = 1 - u;
+                    const px = inv * inv * x1 + 2 * inv * u * mx + u * u * x2;
+                    const py = inv * inv * y1 + 2 * inv * u * my + u * u * y2;
+                    ctx.moveTo(px, py);
+                    ctx.lineTo(px, py + 6.5);
+                }
+                ctx.stroke();
+
+                ctx.fillStyle = flashAmp > 0.2 ? '#ffffff' : restInsCol;
+                const insR = 1.3 + flashAmp * 0.8;
+                ctx.beginPath();
+                for (let p = 1; p < pylons; p++) {
+                    const u = p / pylons;
+                    const inv = 1 - u;
+                    const px = inv * inv * x1 + 2 * inv * u * mx + u * u * x2;
+                    const py = inv * inv * y1 + 2 * inv * u * my + u * u * y2;
+                    ctx.moveTo(px + insR, py);
+                    ctx.arc(px, py, insR, 0, Math.PI * 2);
+                }
+                ctx.fill();
             }
         }
 
@@ -3454,10 +4130,10 @@
                     const flipX = b.vx < 0;
                     const bowDir = flipX ? -1 : 1;
 
-                    // Soft dark water reflection/shadow under hull
-                    ctx.fillStyle = isDay ? 'rgba(8, 28, 36, 0.28)' : 'rgba(0, 0, 0, 0.52)';
+                    // Grounded dark water reflection/shadow under hull
+                    ctx.fillStyle = isDay ? 'rgba(6, 20, 28, 0.44)' : 'rgba(0, 0, 0, 0.62)';
                     ctx.beginPath();
-                    ctx.ellipse(sx + 2.5, by + 3.2, isSail ? 11.5 : 13.5, 4.6, 0.14 * bowDir, 0, Math.PI * 2);
+                    ctx.ellipse(sx + 3.2, by + 3.8, isSail ? 12.5 : 14.5, 5.0, 0.16 * bowDir, 0, Math.PI * 2);
                     ctx.fill();
 
                     // Gentle heading bank (clamped so 3D oblique hull & sail stay upright!)
@@ -3713,13 +4389,13 @@
                     return { x: d.x + wx, y: d.y + bob + wy * TILT_Y - pz, depth: wy };
                 };
 
-                // Foreshortened ground shadow offset SE according to drone altitude
-                const shX = d.x + d.alt * 0.72;
-                const shY = d.y + d.alt * 0.68;
+                // Deep foreshortened ground shadow offset SE according to drone altitude
+                const shX = d.x + d.alt * 0.78;
+                const shY = d.y + d.alt * 0.72;
                 ctx.save();
-                ctx.fillStyle = isDay ? 'rgba(12, 26, 16, 0.22)' : 'rgba(0, 0, 0, 0.38)';
+                ctx.fillStyle = isDay ? 'rgba(8, 18, 10, 0.36)' : 'rgba(0, 0, 0, 0.50)';
                 ctx.beginPath();
-                ctx.ellipse(shX, shY, 6.2, 6.2 * TILT_Y, 0, 0, Math.PI * 2);
+                ctx.ellipse(shX, shY, 6.8, 6.8 * TILT_Y, 0, 0, Math.PI * 2);
                 ctx.fill();
 
                 if (atlasReady) {
@@ -3969,6 +4645,187 @@
             ctx.restore();
         }
 
+        // Per-tile baked static forest & boulder layer (replaces ~1,550 tree + 120 boulder calls/frame with ~75 blits!)
+        const FOREST_PAD_X = 36;
+        const FOREST_PAD_TOP = 44;
+        const FOREST_PAD_BOT = 24;
+        const FOREST_CW = TILE_WORLD + FOREST_PAD_X * 2;
+        const FOREST_CH = Math.ceil(TILE_WORLD * TILT_Y) + FOREST_PAD_TOP + FOREST_PAD_BOT;
+
+        function getTileForestCanvas(tile, isDay, curTreeAtlas) {
+            if (tile.forestCanvas) return tile.forestCanvas;
+            const hasRocks = tile.props && tile.props.some((p) => p.kind === 'rock');
+            if (tile.trees.length === 0 && !hasRocks) {
+                tile.forestCanvas = 'empty';
+                return 'empty';
+            }
+            const fc = document.createElement('canvas');
+            fc.width = FOREST_CW;
+            fc.height = FOREST_CH;
+            const fCtx = fc.getContext('2d');
+            const wx0 = tile.tx * TILE_WORLD;
+            const wy0 = tile.ty * TILE_WORLD;
+
+            // Draw static highland granite boulders first
+            if (hasRocks) {
+                for (let k = 0; k < tile.props.length; k++) {
+                    const p = tile.props[k];
+                    if (p.kind !== 'rock') continue;
+                    const sx = (p.wx - wx0) + FOREST_PAD_X;
+                    const sy = (p.wy - wy0) * TILT_Y + FOREST_PAD_TOP;
+                    const r = p.r;
+                    fCtx.fillStyle = isDay ? 'rgba(10, 18, 12, 0.42)' : 'rgba(0, 0, 0, 0.58)';
+                    fCtx.beginPath();
+                    fCtx.ellipse(sx + r * 0.72, sy + r * 0.30, r * 1.25, r * 0.62, 0.22, 0, Math.PI * 2);
+                    fCtx.fill();
+                    fCtx.fillStyle = isDay ? '#73726c' : '#252c2d';
+                    fCtx.beginPath();
+                    fCtx.moveTo(sx - r, sy + r * 0.2);
+                    fCtx.lineTo(sx - r * 0.45, sy - r * 0.72);
+                    fCtx.lineTo(sx + r * 0.4, sy - r * 0.62);
+                    fCtx.lineTo(sx + r * 1.0, sy + r * 0.18);
+                    fCtx.lineTo(sx + r * 0.2, sy + r * 0.48);
+                    fCtx.closePath();
+                    fCtx.fill();
+                    fCtx.fillStyle = isDay ? '#a3a198' : '#3a4547';
+                    fCtx.beginPath();
+                    fCtx.moveTo(sx - r, sy + r * 0.2);
+                    fCtx.lineTo(sx - r * 0.45, sy - r * 0.72);
+                    fCtx.lineTo(sx + r * 0.22, sy - r * 0.35);
+                    fCtx.lineTo(sx - r * 0.15, sy + r * 0.28);
+                    fCtx.closePath();
+                    fCtx.fill();
+                }
+            }
+
+            // Trees are already sorted by wy in buildTile — bake them in exact 2.5D depth order!
+            for (let k = 0; k < tile.trees.length; k++) {
+                const tr = tile.trees[k];
+                const sx = (tr.wx - wx0) + FOREST_PAD_X;
+                const sy = (tr.wy - wy0) * TILT_Y + FOREST_PAD_TOP;
+                fCtx.drawImage(
+                    curTreeAtlas[tr.kind][tr.variant],
+                    sx - tr.sprOx,
+                    sy - tr.sprOy,
+                    tr.sprW,
+                    tr.sprH
+                );
+            }
+            tile.forestCanvas = fc;
+            return fc;
+        }
+
+        // Per-settlement baked static architecture layer (plazas, roads, lantern posts, shadows, buildings & window glows!)
+        // Replaces ~266 building draws + ~532 shadows + ~400 night glows/frame with ~28 GPU blits!
+        function getSettlementStaticCanvas(s, isDay) {
+            if (s.staticCanvas) return s.staticCanvas;
+            const halfW = s.type === 'city' ? 124 : s.type === 'village' ? 80 : 54;
+            const halfH = s.type === 'city' ? 98 : s.type === 'village' ? 66 : 48;
+            const sc = document.createElement('canvas');
+            sc.width = halfW * 2;
+            sc.height = halfH * 2;
+            const sCtx = sc.getContext('2d');
+            const sx = halfW;
+            const sy = halfH;
+
+            // Foreshortened elliptical packed-earth clearing / cobblestone city square
+            const rx = s.type === 'city' ? 74 : s.type === 'village' ? 42 : s.type === 'camp' ? 24 : 18;
+            sCtx.fillStyle = s.type === 'city'
+                ? (isDay ? 'rgba(168, 152, 122, 0.54)' : 'rgba(32, 34, 28, 0.66)')
+                : (isDay ? 'rgba(166, 148, 114, 0.38)' : 'rgba(26, 30, 24, 0.48)');
+            sCtx.beginPath();
+            sCtx.ellipse(sx, sy, rx, rx * TILT_Y, 0, 0, Math.PI * 2);
+            sCtx.fill();
+
+            if (s.type === 'city') {
+                sCtx.fillStyle = isDay ? 'rgba(154, 146, 130, 0.62)' : 'rgba(46, 48, 42, 0.65)';
+                sCtx.beginPath();
+                sCtx.ellipse(sx, sy, 20, 20 * TILT_Y, 0, 0, Math.PI * 2);
+                sCtx.fill();
+
+                sCtx.strokeStyle = isDay ? 'rgba(132, 114, 86, 0.62)' : 'rgba(72, 68, 54, 0.58)';
+                sCtx.lineWidth = 3.2;
+                sCtx.beginPath();
+                sCtx.ellipse(sx, sy, 36, 36 * TILT_Y, 0, 0, Math.PI * 2);
+                sCtx.stroke();
+                sCtx.lineWidth = 2.4;
+                sCtx.beginPath();
+                sCtx.ellipse(sx, sy, 60, 60 * TILT_Y, 0, 0, Math.PI * 2);
+                sCtx.stroke();
+
+                sCtx.lineWidth = 2.2;
+                sCtx.beginPath();
+                for (let r = 0; r < 6; r++) {
+                    const a = (r / 6) * Math.PI * 2;
+                    sCtx.moveTo(sx, sy);
+                    sCtx.lineTo(sx + Math.cos(a) * 66, sy + Math.sin(a) * 66 * TILT_Y);
+                }
+                sCtx.stroke();
+
+                if (s.streetLights) {
+                    for (let l = 0; l < s.streetLights.length; l++) {
+                        const sl = s.streetLights[l];
+                        const lx = sx + sl.ox;
+                        const ly = sy + sl.oy * TILT_Y;
+                        if (!isDay) {
+                            sCtx.save();
+                            sCtx.globalCompositeOperation = 'lighter';
+                            sCtx.globalAlpha = 0.42;
+                            sCtx.drawImage(spriteGlowAmber, lx - 14, ly - 14 * TILT_Y, 28, 28 * TILT_Y);
+                            sCtx.restore();
+                        }
+                        sCtx.strokeStyle = isDay ? '#3d362e' : '#2a2622';
+                        sCtx.lineWidth = 0.85;
+                        sCtx.beginPath();
+                        sCtx.moveTo(lx, ly);
+                        sCtx.lineTo(lx, ly - 5.8);
+                        sCtx.stroke();
+                        if (!isDay) {
+                            sCtx.save();
+                            sCtx.globalCompositeOperation = 'lighter';
+                            sCtx.globalAlpha = 0.88;
+                            sCtx.drawImage(spriteGlowAmber, lx - 7.5, ly - 5.8 - 7.5, 15, 15);
+                            sCtx.fillStyle = '#fff9df';
+                            sCtx.beginPath();
+                            sCtx.arc(lx, ly - 5.8, 1.0, 0, Math.PI * 2);
+                            sCtx.fill();
+                            sCtx.restore();
+                        }
+                    }
+                }
+            } else if (s.type === 'village') {
+                sCtx.strokeStyle = isDay ? 'rgba(138, 118, 86, 0.44)' : 'rgba(54, 50, 40, 0.42)';
+                sCtx.lineWidth = 1.8;
+                sCtx.beginPath();
+                for (let b = 0; b < s.buildings.length; b++) {
+                    const bld = s.buildings[b];
+                    sCtx.moveTo(sx, sy);
+                    sCtx.lineTo(sx + bld.ox, sy + bld.oy * TILT_Y + 2);
+                }
+                sCtx.stroke();
+            }
+
+            for (let b = 0; b < s.buildings.length; b++) {
+                const bld = s.buildings[b];
+                drawBuilding3D(sx + bld.ox, sy + bld.oy * TILT_Y, bld, isDay, sCtx);
+            }
+
+            // Physically-fitted inverse-square Night hearthlight ambient bounce across city & village plazas
+            if (!isDay && (s.type === 'city' || s.type === 'village')) {
+                const glowR = rx * 1.45;
+                sCtx.save();
+                sCtx.globalCompositeOperation = 'lighter';
+                sCtx.globalAlpha = s.type === 'city' ? 0.30 : 0.20;
+                sCtx.drawImage(spriteGlowAmber, sx - glowR, sy - glowR * TILT_Y, glowR * 2, glowR * 2 * TILT_Y);
+                sCtx.restore();
+            }
+
+            s.staticHalfW = halfW;
+            s.staticHalfH = halfH;
+            s.staticCanvas = sc;
+            return sc;
+        }
+
         let lastTs = performance.now();
         let laserCooldown = 0.2;
         const visibleTilesBuf = [];
@@ -3986,7 +4843,9 @@
             if (modeAttr !== currentThemeMode) {
                 currentThemeMode = modeAttr;
                 tileCache.clear();
+                cableTopologySig = '';
                 waterDirty = true;
+                cloudSimDirty = true;
                 rebuildAtmosphereCache(isDay);
             } else if (atmoTheme !== modeAttr) {
                 rebuildAtmosphereCache(isDay);
@@ -4015,15 +4874,18 @@
             }
 
             // Clear base backdrop color in case a tile is lazily generating
-            ctx.fillStyle = isDay ? '#6d8a68' : '#0b1812';
+            ctx.fillStyle = isDay ? '#567052' : '#0b1812';
             ctx.fillRect(0, 0, width, height);
 
-            // Render visible terrain tiles (instant viewport fill on Frame 1, 1 tile/frame steady-state streaming)
+            // Render visible terrain tiles (instant viewport fill on Frame 1; 1 new tile or 3 PBR upgrades/frame!)
             visibleTilesBuf.length = 0;
             const tileScreenH = Math.ceil(TILE_WORLD * TILT_Y) + 1;
             let builtThisFrame = 0;
+            let upgradedThisFrame = 0;
             let hasAnyWater = false;
             const maxBuild = isStartup ? 120 : 1;
+            // Progressive zero-stutter PBR upgrade (fast 10 tiles/frame if ground atlas arrives after 60ms!)
+            const maxPbrUpgrade = 10;
             for (let ty = minTy; ty <= maxTy; ty++) {
                 for (let tx = minTx; tx <= maxTx; tx++) {
                     const key = tx + ',' + ty;
@@ -4032,10 +4894,17 @@
                         tile = buildTile(tx, ty, isDay);
                         tileCache.set(key, tile);
                         builtThisFrame++;
+                    } else if (tile && tile.needsPbr && upgradedThisFrame < maxPbrUpgrade) {
+                        const fresh = buildTile(tx, ty, isDay);
+                        tile.canvas = fresh.canvas;
+                        tile.waterDepth = fresh.waterDepth;
+                        tile.hasWater = fresh.hasWater;
+                        tile.needsPbr = false;
+                        upgradedThisFrame++;
                     }
                     if (tile) {
-                        const dx = Math.floor(toScreenX(tx * TILE_WORLD));
-                        const dy = Math.floor(toScreenY(ty * TILE_WORLD));
+                        const dx = Math.floor(tx * TILE_WORLD - camX);
+                        const dy = Math.floor((ty * TILE_WORLD - camY) * TILT_Y);
                         ctx.drawImage(tile.canvas, dx, dy, TILE_WORLD + 1, tileScreenH);
                         visibleTilesBuf.push(tile);
                         if (tile.hasWater) hasAnyWater = true;
@@ -4043,86 +4912,84 @@
                 }
             }
 
-            // Physically-based Gerstner-wave water simulation (LUT accelerated + land-tile span skipping)
+            // Step live dynamic volumetric cloud physics (~12 Hz sim + 60 FPS reprojection!)
+            // Runs before water so lakes & rivers mirror the live morphing clouds overhead.
+            stepCloudPhysics(t, isDay);
+
+            // Physically-based isometric water simulation (20 Hz sim + 60 FPS camera-locked reprojection!)
             drawWaterPhysics(t, isDay, hasAnyWater);
 
             // Draw slow-moving 3D water boats before elevated land trees/buildings
             drawBoats(dt, t, isDay);
 
-            // Collect & pre-cull visible rocks, reeds, trees & settlements BEFORE sorting (halves sort size + 0 GC!)
+            // Collect visible settlements (for cables & sorting) and animated shoreline reeds
             renderablesBuf.length = 0;
             visibleSettlementsBuf.length = 0;
             let poolIdx = 0;
-            const pushRenderable = (kind, wy, sx, sy, data) => {
-                let slot = renderablesPool[poolIdx];
-                if (!slot) {
-                    slot = { kind: 0, wy: 0, sx: 0, sy: 0, data: null };
-                    renderablesPool[poolIdx] = slot;
-                }
-                slot.kind = kind;
-                slot.wy = wy;
-                slot.sx = sx;
-                slot.sy = sy;
-                slot.data = data;
-                renderablesBuf.push(slot);
-                poolIdx++;
-            };
             for (let i = 0; i < visibleTilesBuf.length; i++) {
                 const tile = visibleTilesBuf[i];
                 if (tile.props) {
                     for (let k = 0; k < tile.props.length; k++) {
                         const p = tile.props[k];
+                        if (p.kind !== 'reeds') continue;
                         const sx = p.wx - camX;
                         if (sx < -20 || sx > width + 20) continue;
                         const sy = (p.wy - camY) * TILT_Y;
                         if (sy < -20 || sy > height + 20) continue;
-                        pushRenderable(0, p.wy, sx, sy, p);
+                        drawNaturalProp(sx, sy, p, t, isDay);
                     }
-                }
-                for (let k = 0; k < tile.trees.length; k++) {
-                    const tr = tile.trees[k];
-                    const sx = tr.wx - camX;
-                    if (sx < -30 || sx > width + 30) continue;
-                    const sy = (tr.wy - camY) * TILT_Y;
-                    if (sy < -30 || sy > height + 40) continue;
-                    pushRenderable(1, tr.wy, sx, sy, tr);
                 }
                 for (let k = 0; k < tile.settlements.length; k++) {
                     const s = tile.settlements[k];
                     visibleSettlementsBuf.push(s);
                     const sx = s.wx - camX;
-                    if (sx < -120 || sx > width + 120) continue;
+                    if (sx < -130 || sx > width + 130) continue;
                     const sy = (s.wy - camY) * TILT_Y;
-                    if (sy < -120 || sy > height + 120) continue;
-                    pushRenderable(2, s.wy, sx, sy, s);
+                    if (sy < -130 || sy > height + 130) continue;
+                    let slot = renderablesPool[poolIdx];
+                    if (!slot) {
+                        slot = { wy: 0, sx: 0, sy: 0, data: null };
+                        renderablesPool[poolIdx] = slot;
+                    }
+                    slot.wy = s.wy;
+                    slot.sx = sx;
+                    slot.sy = sy;
+                    slot.data = s;
+                    renderablesBuf.push(slot);
+                    poolIdx++;
                 }
             }
 
-            // Draw white randomly-flashing inter-village / inter-city data cables over terrain before buildings
+            // Draw white randomly-flashing inter-settlement data cables (cached topology graph!)
             drawVillageCables(visibleSettlementsBuf, dt, t, isDay);
 
+            // Blit pre-baked per-tile static forest & granite boulder layers in exact back-to-front row order!
+            // Replaces ~1,550 individual tree blits + 1,700-item sort with ~75 fast GPU drawImage calls!
             const curTreeAtlas = ensureTreeSprites(isDay);
-            renderablesBuf.sort((a, b) => a.wy - b.wy);
+            for (let i = 0; i < visibleTilesBuf.length; i++) {
+                const tile = visibleTilesBuf[i];
+                const fc = getTileForestCanvas(tile, isDay, curTreeAtlas);
+                if (fc && fc !== 'empty') {
+                    const dx = Math.floor(tile.tx * TILE_WORLD - camX) - FOREST_PAD_X;
+                    const dy = Math.floor((tile.ty * TILE_WORLD - camY) * TILT_Y) - FOREST_PAD_TOP;
+                    if (dx < width && dx + FOREST_CW > 0 && dy < height && dy + FOREST_CH > 0) {
+                        ctx.drawImage(fc, dx, dy);
+                    }
+                }
+            }
 
+            // Sort only the ~25-35 visible settlements back-to-front & blit their cached static architecture + live animations!
+            renderablesBuf.sort((a, b) => a.wy - b.wy);
             for (let i = 0; i < renderablesBuf.length; i++) {
                 const item = renderablesBuf[i];
                 const sx = item.sx;
                 const sy = item.sy;
-                if (item.kind === 0) {
-                    drawNaturalProp(sx, sy, item.data, t, isDay);
-                } else if (item.kind === 1) {
-                    const tr = item.data;
-                    ctx.drawImage(
-                        curTreeAtlas[tr.kind][tr.variant],
-                        sx - tr.sprOx,
-                        sy - tr.sprOy,
-                        tr.sprW,
-                        tr.sprH
-                    );
-                } else {
-                    const s = item.data;
+                const s = item.data;
 
-                    // Foreshortened elliptical packed-earth clearing / cobblestone city square
+                if (atlasReady) {
+                    const sc = getSettlementStaticCanvas(s, isDay);
+                    ctx.drawImage(sc, Math.floor(sx - s.staticHalfW), Math.floor(sy - s.staticHalfH));
+                } else {
                     const rx = s.type === 'city' ? 74 : s.type === 'village' ? 42 : s.type === 'camp' ? 24 : 18;
                     ctx.fillStyle = s.type === 'city'
                         ? (isDay ? 'rgba(168, 152, 122, 0.54)' : 'rgba(32, 34, 28, 0.66)')
@@ -4130,133 +4997,56 @@
                     ctx.beginPath();
                     ctx.ellipse(sx, sy, rx, rx * TILT_Y, 0, 0, Math.PI * 2);
                     ctx.fill();
-
-                    // Rustic cobblestone plazas, packed-earth ring lanes & wrought-iron lantern posts
-                    if (s.type === 'city') {
-                        // Central flagstone hearth square
-                        ctx.fillStyle = isDay ? 'rgba(154, 146, 130, 0.62)' : 'rgba(46, 48, 42, 0.65)';
-                        ctx.beginPath();
-                        ctx.ellipse(sx, sy, 20, 20 * TILT_Y, 0, 0, Math.PI * 2);
-                        ctx.fill();
-
-                        // Worn dirt & cobble ring lanes + radial roads
-                        ctx.strokeStyle = isDay ? 'rgba(132, 114, 86, 0.62)' : 'rgba(72, 68, 54, 0.58)';
-                        ctx.lineWidth = 3.2;
-                        ctx.beginPath();
-                        ctx.ellipse(sx, sy, 36, 36 * TILT_Y, 0, 0, Math.PI * 2);
-                        ctx.stroke();
-                        ctx.lineWidth = 2.4;
-                        ctx.beginPath();
-                        ctx.ellipse(sx, sy, 60, 60 * TILT_Y, 0, 0, Math.PI * 2);
-                        ctx.stroke();
-
-                        ctx.lineWidth = 2.2;
-                        for (let r = 0; r < 6; r++) {
-                            const a = (r / 6) * Math.PI * 2;
-                            ctx.beginPath();
-                            ctx.moveTo(sx, sy);
-                            ctx.lineTo(sx + Math.cos(a) * 66, sy + Math.sin(a) * 66 * TILT_Y);
-                            ctx.stroke();
-                        }
-
-                        // Wrought-iron lantern posts along avenues (pre-rendered sprite glows: 20x faster!)
-                        if (s.streetLights) {
-                            for (let l = 0; l < s.streetLights.length; l++) {
-                                const sl = s.streetLights[l];
-                                const lx = sx + sl.ox;
-                                const ly = sy + sl.oy * TILT_Y;
-                                if (!isDay) {
-                                    ctx.save();
-                                    ctx.globalCompositeOperation = 'lighter';
-                                    ctx.globalAlpha = 0.42;
-                                    ctx.drawImage(spriteGlowAmber, lx - 14, ly - 14 * TILT_Y, 28, 28 * TILT_Y);
-                                    ctx.restore();
-                                }
-
-                                ctx.strokeStyle = isDay ? '#3d362e' : '#2a2622';
-                                ctx.lineWidth = 0.85;
-                                ctx.beginPath();
-                                ctx.moveTo(lx, ly);
-                                ctx.lineTo(lx, ly - 5.8);
-                                ctx.stroke();
-
-                                if (!isDay) {
-                                    ctx.save();
-                                    ctx.globalCompositeOperation = 'lighter';
-                                    ctx.globalAlpha = 0.88;
-                                    ctx.drawImage(spriteGlowAmber, lx - 7.5, ly - 5.8 - 7.5, 15, 15);
-                                    ctx.fillStyle = '#fff9df';
-                                    ctx.beginPath();
-                                    ctx.arc(lx, ly - 5.8, 1.0, 0, Math.PI * 2);
-                                    ctx.fill();
-                                    ctx.restore();
-                                }
-                            }
-                        }
-                    } else if (s.type === 'village') {
-                        // Subtle worn dirt footpaths radiating from village hearth to cottages
-                        ctx.strokeStyle = isDay ? 'rgba(138, 118, 86, 0.44)' : 'rgba(54, 50, 40, 0.42)';
-                        ctx.lineWidth = 1.8;
-                        for (let b = 0; b < s.buildings.length; b++) {
-                            const bld = s.buildings[b];
-                            ctx.beginPath();
-                            ctx.moveTo(sx, sy);
-                            ctx.lineTo(sx + bld.ox, sy + bld.oy * TILT_Y + 2);
-                            ctx.stroke();
-                        }
-                    }
-
-                    // Draw 3D buildings in depth order
                     for (let b = 0; b < s.buildings.length; b++) {
                         const bld = s.buildings[b];
                         drawBuilding3D(sx + bld.ox, sy + bld.oy * TILT_Y, bld, isDay);
                     }
+                }
 
-                    // Campfire / central hearth fire + subtle drifting smoke trail
-                    const fireX = s.type === 'cabin' ? sx + 4.5 : (s.type === 'city' ? sx - 9 : sx);
-                    const fireY = s.type === 'cabin' ? sy - 14 : (s.type === 'city' ? sy + 4 : sy + 1);
-                    if (s.type !== 'cabin') {
-                        drawCampfire(
-                            fireX,
-                            fireY,
-                            t,
-                            s.seed,
-                            isDay,
-                            s.type === 'city' ? 1.35 : s.type === 'village' ? 1.2 : 0.95
-                        );
-                    }
-                    drawSubtleSmokeTrail(
+                // Live animated central hearth campfire + subtle drifting smoke trail
+                const fireX = s.type === 'cabin' ? sx + 4.5 : (s.type === 'city' ? sx - 9 : sx);
+                const fireY = s.type === 'cabin' ? sy - 14 : (s.type === 'city' ? sy + 4 : sy + 1);
+                if (s.type !== 'cabin') {
+                    drawCampfire(
                         fireX,
                         fireY,
                         t,
                         s.seed,
                         isDay,
-                        s.type === 'city' ? 1.25 : s.type === 'village' ? 1.15 : 0.9
+                        s.type === 'city' ? 1.35 : s.type === 'village' ? 1.2 : 0.95
                     );
+                }
+                drawSubtleSmokeTrail(
+                    fireX,
+                    fireY,
+                    t,
+                    s.seed,
+                    isDay,
+                    s.type === 'city' ? 1.25 : s.type === 'village' ? 1.15 : 0.9
+                );
 
-                    // Subtle drifting ambient smoke wisps rising in 3D altitude
-                    s.smokeTimer -= dt;
-                    if (s.smokeTimer <= 0) {
-                        s.smokeTimer = 0.65 + Math.random() * 0.65;
-                        smokePuffs.push({
-                            wx: s.wx + (s.type === 'cabin' ? 4.5 : (s.type === 'city' ? -9 : 0)) + (Math.random() - 0.5) * 2,
-                            wy: s.wy + (s.type === 'city' ? 6 : 0),
-                            alt: s.type === 'cabin' ? 14 : 3,
-                            r: 2.0,
-                            alpha: isDay ? 0.17 : 0.11,
-                            vx: 9 + Math.random() * 4,
-                            vy: -5 - Math.random() * 3,
-                            vz: 14 + Math.random() * 5,
-                        });
-                    }
+                // Subtle drifting ambient smoke wisps rising in 3D altitude
+                s.smokeTimer -= dt;
+                if (s.smokeTimer <= 0) {
+                    s.smokeTimer = 0.65 + Math.random() * 0.65;
+                    smokePuffs.push({
+                        wx: s.wx + (s.type === 'cabin' ? 4.5 : (s.type === 'city' ? -9 : 0)) + (Math.random() - 0.5) * 2,
+                        wy: s.wy + (s.type === 'city' ? 6 : 0),
+                        alt: s.type === 'cabin' ? 14 : 3,
+                        r: 2.0,
+                        alpha: isDay ? 0.17 : 0.11,
+                        vx: 9 + Math.random() * 4,
+                        vy: -5 - Math.random() * 3,
+                        vz: 14 + Math.random() * 5,
+                    });
+                }
 
-                    // Waving flag(s) on camps, villages, and cities
-                    if (s.type === 'camp' || s.type === 'village') {
-                        drawFlag(sx + (s.type === 'village' ? 14 : 8), sy - 3, s.flagColor, t, s.seed, isDay);
-                    } else if (s.type === 'city') {
-                        drawFlag(sx - 18, sy - 5, s.flagColor, t, s.seed, isDay);
-                        drawFlag(sx + 20, sy + 3, '#4ef2a1', t, s.seed + 3.1, isDay);
-                    }
+                // Live waving flag(s) on camps, villages, and cities
+                if (s.type === 'camp' || s.type === 'village') {
+                    drawFlag(sx + (s.type === 'village' ? 14 : 8), sy - 3, s.flagColor, t, s.seed, isDay);
+                } else if (s.type === 'city') {
+                    drawFlag(sx - 18, sy - 5, s.flagColor, t, s.seed, isDay);
+                    drawFlag(sx + 20, sy + 3, '#4ef2a1', t, s.seed + 3.1, isDay);
                 }
             }
 
@@ -4276,9 +5066,10 @@
             }
             drawLasersAndPings(dt, isDay);
 
-            // High-altitude parallax volumetric cloud overlay + cached single-pass atmosphere/vignette!
+            // High-altitude parallax volumetric cloud overlay + cached atmosphere + analog CRT RF grain!
             drawCloudOverlay(t, isDay);
             ctx.drawImage(atmoCanvas, 0, 0, width, height);
+            drawCrtAnalogGrain(t, isDay);
 
             if (!reducedMotion) {
                 requestAnimationFrame(frame);
@@ -4289,12 +5080,27 @@
         window.addEventListener('hearth-theme-change', () => {
             currentThemeMode = isDayMode() ? 'day' : 'night';
             tileCache.clear();
+            cableTopologySig = '';
             waterDirty = true;
+            cloudSimDirty = true;
+            if (groundReady && typeof startLoop === 'function') startLoop();
             if (reducedMotion) frame(performance.now());
         });
 
+        let loopStarted = false;
+        function startLoop() {
+            if (loopStarted) return;
+            loopStarted = true;
+            requestAnimationFrame(frame);
+        }
+
         resize();
-        requestAnimationFrame(frame);
+        // Give local 28 KB ground/sprite WebPs a brief 60ms head-start so Frame 1 renders full PBR on the first paint (zero double-build!)
+        if (typeof Image !== 'undefined' && typeof setTimeout !== 'undefined') {
+            setTimeout(startLoop, 60);
+        } else {
+            startLoop();
+        }
     }
 
     if (document.readyState === 'loading') {
