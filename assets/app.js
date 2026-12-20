@@ -414,6 +414,25 @@ document.addEventListener('DOMContentLoaded', () => {
         authorInput.value = savedName;
     }
 
+    // Night (Dark) / Day (Light) Wilderness Flyover + Theme toggle
+    const themeBtn = document.getElementById('theme-mode-btn');
+    let currentTheme = localStorage.getItem('hearth_theme_mode') || 'night';
+    const applyThemeMode = () => {
+        document.body.setAttribute('data-theme', currentTheme);
+        localStorage.setItem('hearth_theme_mode', currentTheme);
+        if (themeBtn) {
+            themeBtn.textContent = currentTheme === 'day' ? 'MODE: DAY' : 'MODE: NIGHT';
+        }
+        window.dispatchEvent(new CustomEvent('hearth-theme-change', { detail: { theme: currentTheme } }));
+    };
+    applyThemeMode();
+    if (themeBtn) {
+        themeBtn.addEventListener('click', () => {
+            currentTheme = currentTheme === 'night' ? 'day' : 'night';
+            applyThemeMode();
+        });
+    }
+
     // Greenhouse Signal Glitchcore intensity toggle (defaults to MAX corrupted)
     const glitchModes = [
         { key: 'corrupted', label: 'GLITCH: MAX' },

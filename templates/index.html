@@ -5,11 +5,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>HEARTH</title>
+    <script src="/assets/flyover.js" defer></script>
     <script src="/assets/app.js" defer></script>
     <link rel="stylesheet" href="/assets/style.css">
 </head>
 
-<body data-glitch="corrupted">
+<body data-theme="night" data-glitch="corrupted">
+    <canvas id="hearth-flyover" aria-hidden="true"></canvas>
     <header>
         <div class="header-left">
             <div class="brand-lockup">
@@ -49,6 +51,7 @@
             </div>
         </div>
         <div class="header-right">
+            <button id="theme-mode-btn" type="button" class="action-btn theme-toggle" title="Toggle Night (Dark) / Day (Light) flyover mode">MODE: NIGHT</button>
             <button id="glitch-mode-btn" type="button" class="action-btn glitch-toggle" title="Cycle glitchcore intensity">GLITCH: MAX</button>
             <div id="status" title="Peer ID: {{ peer_id_short }}">{{ onion_address }}</div>
         </div>
