@@ -17,9 +17,10 @@
     'use strict';
 
     const TILE_WORLD = 160;   // World size per cached terrain tile (px)
-    const TILE_RES = 64;      // Crisp smooth internal tile resolution (drawn at 160x99 with bilinear smoothing)
-    const COARSE_RES = 32;    // Exact 2x coarse sampling grid for smooth terrain height/moist/river fields
+    const TILE_RES = 96;      // Ultra-crisp native-sharpness tile resolution for PBR ground textures!
+    const COARSE_RES = 32;    // Exact 3x coarse sampling grid (zero extra sampleTerrain calls!)
     const COARSE_STRIDE = COARSE_RES + 3; // Includes 1-cell border apron for 100% seamless C1 tile slopes!
+    const THIRD_LUT = [0, 1 / 3, 2 / 3];
     const TILT_Y = 0.62;      // Steeper ~38° oblique aerial tilt for strong 3D depth
     const CAM_VX = 6.2;       // Gentle diagonal eastward drift (world px/s)
     const CAM_VY = -15.0;     // Calm scenic northward glide (world px/s, scaled by TILT_Y on screen)
@@ -207,21 +208,281 @@
         coarseGrove[idx] = valueNoise(wx * 0.009 - 12.1, wy * 0.009 + 24.8);
     }
 
-    // Smoothly blended realistic biome color using bilinearly interpolated coarse fields + smooth LUT micro-grain
+    // Pre-extracted 128x128 seamless PBR ground material swatches (0=grass, 1=forest, 2=sand, 3=rock)
+    // Populated asynchronously when hearth_ground.webp loads (28 KB), with instant procedural fallback!
+    const GMAT_SIZE = 128;
+    const GMAT_MASK = GMAT_SIZE - 1;
+    let groundReady = false;
+    const gMatR = [new Uint8Array(GMAT_SIZE * GMAT_SIZE), new Uint8Array(GMAT_SIZE * GMAT_SIZE), new Uint8Array(GMAT_SIZE * GMAT_SIZE), new Uint8Array(GMAT_SIZE * GMAT_SIZE)];
+    const gMatG = [new Uint8Array(GMAT_SIZE * GMAT_SIZE), new Uint8Array(GMAT_SIZE * GMAT_SIZE), new Uint8Array(GMAT_SIZE * GMAT_SIZE), new Uint8Array(GMAT_SIZE * GMAT_SIZE)];
+    const gMatB = [new Uint8Array(GMAT_SIZE * GMAT_SIZE), new Uint8Array(GMAT_SIZE * GMAT_SIZE), new Uint8Array(GMAT_SIZE * GMAT_SIZE), new Uint8Array(GMAT_SIZE * GMAT_SIZE)];
+    const gMatH = [new Float32Array(GMAT_SIZE * GMAT_SIZE), new Float32Array(GMAT_SIZE * GMAT_SIZE), new Float32Array(GMAT_SIZE * GMAT_SIZE), new Float32Array(GMAT_SIZE * GMAT_SIZE)];
+    const gMatNx = [new Float32Array(GMAT_SIZE * GMAT_SIZE), new Float32Array(GMAT_SIZE * GMAT_SIZE), new Float32Array(GMAT_SIZE * GMAT_SIZE), new Float32Array(GMAT_SIZE * GMAT_SIZE)];
+    const gMatNy = [new Float32Array(GMAT_SIZE * GMAT_SIZE), new Float32Array(GMAT_SIZE * GMAT_SIZE), new Float32Array(GMAT_SIZE * GMAT_SIZE), new Float32Array(GMAT_SIZE * GMAT_SIZE)];
+
+    function extractGroundMaterials(img) {
+        const c = document.createElement('canvas');
+        c.width = 256;
+        c.height = 256;
+        const gCtx = c.getContext('2d');
+        gCtx.drawImage(img, 0, 0, 256, 256);
+        let pxData;
+        try {
+            pxData = gCtx.getImageData(0, 0, 256, 256).data;
+        } catch (_) {
+            return false;
+        }
+        // Quadrants: 0=grass (0,0), 1=forest (128,0), 2=sand (0,128), 3=rock (128,128)
+        const offsets = [[0, 0], [128, 0], [0, 128], [128, 128]];
+        for (let m = 0; m < 4; m++) {
+            const ox = offsets[m][0];
+            const oy = offsets[m][1];
+            const rArr = gMatR[m], gArr = gMatG[m], bArr = gMatB[m], hArr = gMatH[m];
+            let minL = 255, maxL = 0;
+            for (let y = 0; y < GMAT_SIZE; y++) {
+                const srcRow = (oy + y) * 256 + ox;
+                const dstRow = y * GMAT_SIZE;
+                for (let x = 0; x < GMAT_SIZE; x++) {
+                    const si = (srcRow + x) * 4;
+                    const r = pxData[si], g = pxData[si + 1], b = pxData[si + 2];
+                    const di = dstRow + x;
+                    rArr[di] = r;
+                    gArr[di] = g;
+                    bArr[di] = b;
+                    const lum = r * 0.299 + g * 0.587 + b * 0.114;
+                    hArr[di] = lum;
+                    if (lum < minL) minL = lum;
+                    if (lum > maxL) maxL = lum;
+                }
+            }
+            const invRange = 1 / Math.max(1, maxL - minL);
+            for (let i = 0; i < hArr.length; i++) {
+                hArr[i] = (hArr[i] - minL) * invRange;
+            }
+            // Compute periodic central-difference micro-normal slopes for crisp NW sunlit surface relief!
+            const nxArr = gMatNx[m], nyArr = gMatNy[m];
+            for (let y = 0; y < GMAT_SIZE; y++) {
+                const row = y * GMAT_SIZE;
+                const rowM = ((y - 1) & GMAT_MASK) * GMAT_SIZE;
+                const rowP = ((y + 1) & GMAT_MASK) * GMAT_SIZE;
+                for (let x = 0; x < GMAT_SIZE; x++) {
+                    const xm = (x - 1) & GMAT_MASK;
+                    const xp = (x + 1) & GMAT_MASK;
+                    nxArr[row + x] = (hArr[row + xp] - hArr[row + xm]) * 0.5;
+                    nyArr[row + x] = (hArr[rowP + x] - hArr[rowM + x]) * 0.5;
+                }
+            }
+        }
+        groundReady = true;
+        return true;
+    }
+
+    // AAA Isometric Ground Shader: Height-based PBR material splatmapping (Manor Lords / Anno 1800 style!)
+    // Combines 4 seamless photogrammetric ground swatches with dual-scale stochastic anti-tiling,
+    // height-lerp transitions, micro-normal relief lighting, hydraulic slope erosion & macro-noise harmony.
     function shadeTerrainCell(wx, wy, h, m, rv, hx, hy, patch, grove, isDay, out) {
         if (h < 0.365) {
             // Subtle warm sandy/pebbly riverbed visible through translucent shallow littoral water!
             const t = clamp((h - 0.18) / 0.185, 0, 1);
             const k = t * t * (3 - 2 * t);
-            const bedGrain = (valueNoise(wx * 0.24, wy * 0.24) - 0.5) * (isDay ? 18 : 6);
-            out[0] = clamp((isDay ? 22 : 6) + ((isDay ? 114 : 20) - (isDay ? 22 : 6)) * k + bedGrain, 0, 255);
-            out[1] = clamp((isDay ? 62 : 16) + ((isDay ? 118 : 28) - (isDay ? 62 : 16)) * k + bedGrain, 0, 255);
-            out[2] = clamp((isDay ? 86 : 24) + ((isDay ? 98 : 26) - (isDay ? 86 : 24)) * k + bedGrain * 0.7, 0, 255);
+            if (groundReady) {
+                const si = (Math.floor(wy * 0.9) & GMAT_MASK) * GMAT_SIZE + (Math.floor(wx * 0.9) & GMAT_MASK);
+                const sr = gMatR[2][si], sg = gMatG[2][si], sb = gMatB[2][si];
+                const bedR = isDay ? sr * 0.72 : sr * 0.14;
+                const bedG = isDay ? sg * 0.78 : sg * 0.19;
+                const bedB = isDay ? sb * 0.70 : sb * 0.20;
+                out[0] = clamp((isDay ? 20 : 5) + (bedR - (isDay ? 20 : 5)) * k, 0, 255);
+                out[1] = clamp((isDay ? 60 : 15) + (bedG - (isDay ? 60 : 15)) * k, 0, 255);
+                out[2] = clamp((isDay ? 84 : 23) + (bedB - (isDay ? 84 : 23)) * k, 0, 255);
+            } else {
+                const bedGrain = (valueNoise(wx * 0.24, wy * 0.24) - 0.5) * (isDay ? 18 : 6);
+                out[0] = clamp((isDay ? 22 : 6) + ((isDay ? 114 : 20) - (isDay ? 22 : 6)) * k + bedGrain, 0, 255);
+                out[1] = clamp((isDay ? 62 : 16) + ((isDay ? 118 : 28) - (isDay ? 62 : 16)) * k + bedGrain, 0, 255);
+                out[2] = clamp((isDay ? 86 : 24) + ((isDay ? 98 : 26) - (isDay ? 86 : 24)) * k + bedGrain * 0.7, 0, 255);
+            }
             out[3] = Math.max(1, Math.min(255, Math.round(((0.365 - h) / 0.24) * 255)));
             return;
         }
 
         const slopeMag = Math.sqrt(hx * hx + hy * hy);
+
+        if (groundReady) {
+            // Dual-scale rotated stochastic UVs eliminate visible repeating texture grids!
+            const u0 = Math.floor(wx * 0.92) & GMAT_MASK;
+            const v0 = Math.floor(wy * 0.92) & GMAT_MASK;
+            const i0 = v0 * GMAT_SIZE + u0;
+            const u1 = Math.floor(wy * 0.58 + 47) & GMAT_MASK;
+            const v1 = Math.floor(-wx * 0.58 + 83) & GMAT_MASK;
+            const i1 = v1 * GMAT_SIZE + u1;
+            const sMix = clamp(0.32 + patch * 0.36, 0.14, 0.52);
+            const sKeep = 1 - sMix;
+
+            // Compute biome splat weights: Sand (2), Grass (0), Forest Floor (1), Alpine Rock (3), Snow (4)
+            let wSand = 0, wGrass = 0, wForest = 0, wRock = 0, wSnow = 0;
+
+            if (h < 0.415) {
+                const shoreT = clamp((h - 0.365) / 0.050, 0, 1);
+                wSand = (1 - smoothstep(shoreT)) * (1 - clamp(rv * 0.75, 0, 0.55));
+                wGrass = 1 - wSand;
+            } else if (h < 0.64) {
+                wGrass = 1.0;
+            } else {
+                const alpT = smoothstep(clamp((h - 0.62) / 0.10, 0, 1));
+                wRock = alpT;
+                wGrass = 1 - alpT;
+            }
+
+            // Lush woodland moss & leaf-litter floor beneath forest groves and moist river valleys
+            if (wGrass > 0.02) {
+                const fMask = clamp((grove - 0.44) * 1.9 + (m - 0.46) * 1.15 + rv * 0.65, 0, 0.92);
+                wForest = wGrass * fMask;
+                wGrass -= wForest;
+            }
+
+            // Steep hillsides & mountain crags expose fractured cliff strata (Manor Lords / Anno slope splat)
+            if (slopeMag > 0.0082) {
+                const slopeRock = clamp((slopeMag - 0.0082) / 0.0115, 0, 0.92);
+                wRock = Math.max(wRock, slopeRock);
+                const rem = 1 - slopeRock;
+                wGrass *= rem;
+                wForest *= rem;
+                wSand *= rem;
+            }
+
+            // High alpine snow settles into gentler hollows & rock crevices while jagged granite crags punch through!
+            if (h > 0.742) {
+                wSnow = clamp(smoothstep(clamp((h - 0.742) / 0.11, 0, 1)) - slopeMag * 21.0, 0, 0.92);
+                const rem = 1 - wSnow;
+                wRock *= rem;
+                wGrass *= rem;
+                wForest *= rem;
+            }
+
+            // Sample active PBR material swatches & perform true height-based blending (hard rocks/pebbles break through!)
+            let e0 = -1, e1 = -1, e2 = -1, e3 = -1, e4 = -1;
+            let r0 = 0, g0 = 0, b0 = 0, nx0 = 0, ny0 = 0;
+            let r1 = 0, g1 = 0, b1 = 0, nx1 = 0, ny1 = 0;
+            let r2 = 0, g2 = 0, b2 = 0, nx2 = 0, ny2 = 0;
+            let r3 = 0, g3 = 0, b3 = 0, nx3 = 0, ny3 = 0;
+
+            if (wGrass > 0.01) {
+                r0 = gMatR[0][i0] * sKeep + gMatR[0][i1] * sMix;
+                g0 = gMatG[0][i0] * sKeep + gMatG[0][i1] * sMix;
+                b0 = gMatB[0][i0] * sKeep + gMatB[0][i1] * sMix;
+                nx0 = gMatNx[0][i0] * sKeep + gMatNx[0][i1] * sMix;
+                ny0 = gMatNy[0][i0] * sKeep + gMatNy[0][i1] * sMix;
+                const mh = gMatH[0][i0] * sKeep + gMatH[0][i1] * sMix;
+                e0 = wGrass + (mh - 0.5) * 0.28;
+            }
+            if (wForest > 0.01) {
+                r1 = gMatR[1][i0] * sKeep + gMatR[1][i1] * sMix;
+                g1 = gMatG[1][i0] * sKeep + gMatG[1][i1] * sMix;
+                b1 = gMatB[1][i0] * sKeep + gMatB[1][i1] * sMix;
+                nx1 = gMatNx[1][i0] * sKeep + gMatNx[1][i1] * sMix;
+                ny1 = gMatNy[1][i0] * sKeep + gMatNy[1][i1] * sMix;
+                const mh = gMatH[1][i0] * sKeep + gMatH[1][i1] * sMix;
+                e1 = wForest + (mh - 0.5) * 0.30;
+            }
+            if (wSand > 0.01) {
+                r2 = gMatR[2][i0] * sKeep + gMatR[2][i1] * sMix;
+                g2 = gMatG[2][i0] * sKeep + gMatG[2][i1] * sMix;
+                b2 = gMatB[2][i0] * sKeep + gMatB[2][i1] * sMix;
+                nx2 = gMatNx[2][i0] * sKeep + gMatNx[2][i1] * sMix;
+                ny2 = gMatNy[2][i0] * sKeep + gMatNy[2][i1] * sMix;
+                const mh = gMatH[2][i0] * sKeep + gMatH[2][i1] * sMix;
+                e2 = wSand + (mh - 0.5) * 0.34;
+            }
+            if (wRock > 0.01) {
+                r3 = gMatR[3][i0] * sKeep + gMatR[3][i1] * sMix;
+                g3 = gMatG[3][i0] * sKeep + gMatG[3][i1] * sMix;
+                b3 = gMatB[3][i0] * sKeep + gMatB[3][i1] * sMix;
+                nx3 = gMatNx[3][i0] * sKeep + gMatNx[3][i1] * sMix;
+                ny3 = gMatNy[3][i0] * sKeep + gMatNy[3][i1] * sMix;
+                const mh = gMatH[3][i0] * sKeep + gMatH[3][i1] * sMix;
+                // Rocks break crisply through grass & snow along raised fracture ridges!
+                e3 = wRock + (mh - 0.45) * 0.44;
+            }
+            if (wSnow > 0.01) {
+                const rockCrevice = 1 - (gMatH[3][i0] * sKeep + gMatH[3][i1] * sMix);
+                e4 = wSnow + (rockCrevice - 0.5) * 0.38;
+            }
+
+            let maxE = e0;
+            if (e1 > maxE) maxE = e1;
+            if (e2 > maxE) maxE = e2;
+            if (e3 > maxE) maxE = e3;
+            if (e4 > maxE) maxE = e4;
+            const depthWin = 0.24;
+            const bW0 = e0 > maxE - depthWin ? e0 - (maxE - depthWin) : 0;
+            const bW1 = e1 > maxE - depthWin ? e1 - (maxE - depthWin) : 0;
+            const bW2 = e2 > maxE - depthWin ? e2 - (maxE - depthWin) : 0;
+            const bW3 = e3 > maxE - depthWin ? e3 - (maxE - depthWin) : 0;
+            const bW4 = e4 > maxE - depthWin ? e4 - (maxE - depthWin) : 0;
+            const wSum = bW0 + bW1 + bW2 + bW3 + bW4 + 1e-5;
+            const invW = 1 / wSum;
+
+            // Wind-sculpted alpine snowdrift grain + subtle blue-cool shadow tint in hollows
+            const snowDrift = (gMatH[2][i0] * sKeep + gMatH[2][i1] * sMix) - 0.5;
+            const snowR = 228 + snowDrift * 26;
+            const snowG = 234 + snowDrift * 24;
+            const snowB = 242 + snowDrift * 18;
+            const snx = (gMatNx[2][i0] * sKeep + gMatNx[2][i1] * sMix) * 0.75;
+            const sny = (gMatNy[2][i0] * sKeep + gMatNy[2][i1] * sMix) * 0.75;
+            let r = (r0 * bW0 + r1 * bW1 + r2 * bW2 + r3 * bW3 + snowR * bW4) * invW;
+            let g = (g0 * bW0 + g1 * bW1 + g2 * bW2 + g3 * bW3 + snowG * bW4) * invW;
+            let b = (b0 * bW0 + b1 * bW1 + b2 * bW2 + b3 * bW3 + snowB * bW4) * invW;
+            const mNx = (nx0 * bW0 + nx1 * bW1 + nx2 * bW2 + nx3 * bW3 + snx * bW4) * invW;
+            const mNy = (ny0 * bW0 + ny1 * bW1 + ny2 * bW2 + ny3 * bW3 + sny * bW4) * invW;
+
+            // Macro-noise natural meadow warmth / highland coolness modulation (breaks any large-scale uniformity!)
+            const macroShift = patch * 0.22 + (m - 0.5) * -0.14;
+            if (bW0 > 0) {
+                const gm = bW0 * invW;
+                r *= 1 + macroShift * 0.55 * gm;
+                g *= 1 + (0.08 + macroShift * 0.25) * gm;
+                b *= 1 - 0.06 * gm;
+            }
+
+            // Damp wet-sand / wet-earth shoreline rim right at the water's edge (Manor Lords / AoE2 DE!)
+            if (h < 0.378) {
+                const wetK = 1 - (h - 0.365) / 0.013;
+                const dark = 1 - wetK * 0.42;
+                r *= dark;
+                g *= dark * 0.98;
+                b *= dark * 0.92;
+            }
+
+            // Subtle sedimentary cliff strata & hydraulic erosion scree streaks on steep alpine flanks
+            if (h > 0.58 && bW3 > 0) {
+                const strata = SIN_LUT[((h * 115 + patch * 3.5) * LUT_SCALE) & LUT_MASK] * 0.10 * (bW3 * invW);
+                const erode = slopeMag > 0.012 ? clamp((slopeMag - 0.012) * 18, 0, 0.22) : 0;
+                const rk = 1 + strata - erode;
+                r *= rk;
+                g *= rk;
+                b *= rk * 1.02;
+            }
+
+            // Combine macro terrain hillshade + PBR micro-normal relief from NW directional sunlight
+            const effHx = hx + mNx * 0.0085;
+            const effHy = hy + mNy * 0.0085;
+            const slopeShade = clamp((-effHx * 46.0 - effHy * 38.0), -0.46, 0.46);
+            const shadeFactor = 1.0 + slopeShade * (isDay ? 0.96 : 0.84);
+
+            if (isDay) {
+                // Warm aerial daylight atmospheric lift so shadows stay lush and readable
+                out[0] = clamp(r * shadeFactor * 1.04 + 6, 0, 255);
+                out[1] = clamp(g * shadeFactor * 1.05 + 8, 0, 255);
+                out[2] = clamp(b * shadeFactor * 0.98 + 5, 0, 255);
+            } else {
+                // Rich cool moonlit emerald-slate twilight grade matching our Night diorama sprites
+                out[0] = clamp(r * shadeFactor * 0.23 + 2, 0, 255);
+                out[1] = clamp(g * shadeFactor * 0.32 + 5, 0, 255);
+                out[2] = clamp(b * shadeFactor * 0.38 + 8, 0, 255);
+            }
+            out[3] = 0;
+            return;
+        }
+
         const grain1 = valueNoise(wx * 0.16, wy * 0.19) - 0.5;
         const grain2 = valueNoise(wx * 0.42, wy * 0.46) - 0.5;
         const tex = grain1 * 0.62 + grain2 * 0.38;
@@ -461,6 +722,17 @@
             atlasImg.decoding = 'async';
             atlasImg.onload = () => buildDerivedAtlases(atlasImg);
             atlasImg.src = window.__HEARTH_ATLAS_URI__ || '/assets/sprites/hearth_atlas.webp';
+
+            const groundImg = new Image();
+            groundImg.decoding = 'async';
+            groundImg.onload = () => {
+                if (extractGroundMaterials(groundImg)) {
+                    tileCache.clear();
+                    waterDirty = true;
+                    if (reducedMotion) frame(performance.now());
+                }
+            };
+            groundImg.src = window.__HEARTH_GROUND_URI__ || '/assets/sprites/hearth_ground.webp';
         }
 
         // Pre-rendered 64x64 radial glow sprites (eliminates hundreds of per-frame createRadialGradient calls!)
@@ -785,54 +1057,33 @@
             let dIdx = 0;
             for (let py = 0; py < TILE_RES; py++) {
                 const wy = wy0 + py * step;
-                const cy = (py >> 1) + 1;
-                const fy = (py & 1) * 0.5;
+                const cy = ((py / 3) | 0) + 1;
+                const fy = THIRD_LUT[py % 3];
+                const fy1 = 1 - fy;
                 const r0 = cy * COARSE_STRIDE;
                 const r1 = r0 + COARSE_STRIDE;
                 for (let px = 0; px < TILE_RES; px++) {
                     const wx = wx0 + px * step;
-                    const cx = (px >> 1) + 1;
-                    const fx = (px & 1) * 0.5;
+                    const cx = ((px / 3) | 0) + 1;
+                    const fx = THIRD_LUT[px % 3];
+                    const fx1 = 1 - fx;
                     const c00 = r0 + cx;
                     const c10 = c00 + 1;
                     const c01 = r1 + cx;
                     const c11 = c01 + 1;
 
-                    // Smooth bilinear interpolation from 32x32 coarse field + vertex slopes onto 64x64 pixel grid
-                    let h, m, rv, patch, grove, hx, hy;
-                    if (fx === 0 && fy === 0) {
-                        h = coarseH[c00];
-                        m = coarseM[c00];
-                        rv = coarseR[c00];
-                        patch = coarsePatch[c00];
-                        grove = coarseGrove[c00];
-                        hx = coarseHx[c00];
-                        hy = coarseHy[c00];
-                    } else if (fy === 0) {
-                        h = (coarseH[c00] + coarseH[c10]) * 0.5;
-                        m = (coarseM[c00] + coarseM[c10]) * 0.5;
-                        rv = (coarseR[c00] + coarseR[c10]) * 0.5;
-                        patch = (coarsePatch[c00] + coarsePatch[c10]) * 0.5;
-                        grove = (coarseGrove[c00] + coarseGrove[c10]) * 0.5;
-                        hx = (coarseHx[c00] + coarseHx[c10]) * 0.5;
-                        hy = (coarseHy[c00] + coarseHy[c10]) * 0.5;
-                    } else if (fx === 0) {
-                        h = (coarseH[c00] + coarseH[c01]) * 0.5;
-                        m = (coarseM[c00] + coarseM[c01]) * 0.5;
-                        rv = (coarseR[c00] + coarseR[c01]) * 0.5;
-                        patch = (coarsePatch[c00] + coarsePatch[c01]) * 0.5;
-                        grove = (coarseGrove[c00] + coarseGrove[c01]) * 0.5;
-                        hx = (coarseHx[c00] + coarseHx[c01]) * 0.5;
-                        hy = (coarseHy[c00] + coarseHy[c01]) * 0.5;
-                    } else {
-                        h = (coarseH[c00] + coarseH[c10] + coarseH[c01] + coarseH[c11]) * 0.25;
-                        m = (coarseM[c00] + coarseM[c10] + coarseM[c01] + coarseM[c11]) * 0.25;
-                        rv = (coarseR[c00] + coarseR[c10] + coarseR[c01] + coarseR[c11]) * 0.25;
-                        patch = (coarsePatch[c00] + coarsePatch[c10] + coarsePatch[c01] + coarsePatch[c11]) * 0.25;
-                        grove = (coarseGrove[c00] + coarseGrove[c10] + coarseGrove[c01] + coarseGrove[c11]) * 0.25;
-                        hx = (coarseHx[c00] + coarseHx[c10] + coarseHx[c01] + coarseHx[c11]) * 0.25;
-                        hy = (coarseHy[c00] + coarseHy[c10] + coarseHy[c01] + coarseHy[c11]) * 0.25;
-                    }
+                    // Smooth bilinear interpolation from 32x32 coarse field onto ultra-crisp 96x96 PBR ground grid
+                    const w00 = fx1 * fy1;
+                    const w10 = fx * fy1;
+                    const w01 = fx1 * fy;
+                    const w11 = fx * fy;
+                    const h = coarseH[c00] * w00 + coarseH[c10] * w10 + coarseH[c01] * w01 + coarseH[c11] * w11;
+                    const m = coarseM[c00] * w00 + coarseM[c10] * w10 + coarseM[c01] * w01 + coarseM[c11] * w11;
+                    const rv = coarseR[c00] * w00 + coarseR[c10] * w10 + coarseR[c01] * w01 + coarseR[c11] * w11;
+                    const patch = coarsePatch[c00] * w00 + coarsePatch[c10] * w10 + coarsePatch[c01] * w01 + coarsePatch[c11] * w11;
+                    const grove = coarseGrove[c00] * w00 + coarseGrove[c10] * w10 + coarseGrove[c01] * w01 + coarseGrove[c11] * w11;
+                    const hx = coarseHx[c00] * w00 + coarseHx[c10] * w10 + coarseHx[c01] * w01 + coarseHx[c11] * w11;
+                    const hy = coarseHy[c00] * w00 + coarseHy[c10] * w10 + coarseHy[c01] * w01 + coarseHy[c11] * w11;
 
                     shadeTerrainCell(wx, wy, h, m, rv, hx, hy, patch, grove, isDay, cellOut);
                     data[idx] = cellOut[0];
