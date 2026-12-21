@@ -59,6 +59,7 @@ async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 }
 
 async fn security_headers(req: Request, next: Next) -> Response {
+    let is_asset = req.uri().path().starts_with("/assets/");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
@@ -75,6 +76,12 @@ async fn security_headers(req: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    if is_asset {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=604800"),
+        );
+    }
     resp
 }
 
@@ -443,7 +450,7 @@ async fn main() -> anyhow::Result<()> {
             "/bridges/verify-introduction",
             post(verify_vouched_intro_handler),
         )
-        .nest_service("/assets", ServeDir::new("assets"))
+        .nest_service("/assets", ServeDir::new("assets").precompressed_gzip())
         .layer(middleware::from_fn(security_headers))
         .with_state(app_state.clone());
 
