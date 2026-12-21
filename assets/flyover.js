@@ -969,6 +969,7 @@
         const spriteGlowAmber = makeInverseSquareGlow(255, 246, 206, 238, 128, 38, 0.28);
         const spriteGlowWhite = makeInverseSquareGlow(255, 255, 255, 224, 240, 255, 0.30);
         const spriteGlowEmerald = makeInverseSquareGlow(232, 255, 242, 48, 212, 148, 0.28);
+        const spriteGlowRed = makeInverseSquareGlow(255, 226, 226, 245, 36, 46, 0.28);
         const spriteSmokeDay = makeGlowSprite([
             [0, 'rgba(242, 238, 228, 1)'],
             [1, 'rgba(242, 238, 228, 0)'],
@@ -1606,7 +1607,7 @@
 
         function seedDrones() {
             drones.length = 0;
-            const count = Math.max(6, Math.min(9, Math.floor(width / 190)));
+            const count = Math.max(1, Math.min(2, Math.floor(width / 640)));
             for (let i = 0; i < count; i++) {
                 const angle = 0.25 + (i * 0.94) % (Math.PI * 1.85);
                 const speed = 28 + (i % 3) * 11;
@@ -2070,7 +2071,7 @@
 
             // Spawn slow-moving 3D wooden boats (tugboats & sailboats) once per water tile
             const tileKey = tx + ',' + ty;
-            if (hasWater && !spawnedWaterTiles.has(tileKey) && boats.length < 18) {
+            if (hasWater && !spawnedWaterTiles.has(tileKey) && boats.length < 4) {
                 spawnedWaterTiles.add(tileKey);
                 if (spawnedWaterTiles.size > 400) spawnedWaterTiles.clear();
                 const brx = hash2(tx + 61, ty + 12);
@@ -3901,7 +3902,7 @@
                         drawnPairs.add(pairKey);
                         let st = cableFlashes.get(pairKey);
                         if (!st) {
-                            st = { cooldown: Math.random() * 0.9, flashLeft: 0, flashDur: 0.12 };
+                            st = { cooldown: 1.2 + Math.random() * 9.0, flashLeft: 0, flashDur: 0.12 };
                             cableFlashes.set(pairKey, st);
                         }
                         links.push({
@@ -3941,16 +3942,26 @@
                 let flashAmp = 0;
                 if (st.flashLeft > 0) {
                     st.flashLeft = Math.max(0, st.flashLeft - dt);
-                    flashAmp = Math.sin((st.flashLeft / st.flashDur) * Math.PI);
+                    const p = 1 - (st.flashLeft / Math.max(st.flashDur, 0.01));
+                    const env = p < 0.22 ? (p / 0.22) : Math.pow(Math.max(0, 1 - (p - 0.22) / 0.78), 1.65);
+                    flashAmp = env * (st.peakAmp || 1);
                 } else {
                     st.cooldown -= dt;
                     if (st.cooldown <= 0) {
-                        st.flashDur = 0.08 + Math.random() * 0.12;
+                        st.flashDur = 0.065 + Math.random() * 0.145;
                         st.flashLeft = st.flashDur;
-                        st.cooldown = Math.random() < 0.42
-                            ? 0.06 + Math.random() * 0.14
-                            : 0.28 + Math.random() * 1.45;
-                        flashAmp = 0.78;
+                        st.peakAmp = 0.58 + Math.random() * 0.55;
+                        if (st.burstLeft > 0) {
+                            st.burstLeft--;
+                            st.cooldown = 0.06 + Math.random() * 0.18;
+                        } else if (Math.random() < (ln.isCityLink ? 0.18 : 0.11)) {
+                            st.burstLeft = 1 + Math.floor(Math.random() * 2);
+                            st.cooldown = 0.06 + Math.random() * 0.18;
+                        } else {
+                            const mean = ln.isCityLink ? 7.5 : 14.0;
+                            st.cooldown = Math.min(26.0, Math.max(1.4, -Math.log(1 - Math.random() * 0.985) * mean));
+                        }
+                        flashAmp = st.peakAmp * 0.75;
                     }
                 }
 
@@ -4171,6 +4182,27 @@
                     ctx.beginPath();
                     ctx.arc(bowX, bowY - 3.2, 1.0, 0, Math.PI * 2);
                     ctx.fill();
+
+                    // Maritime navigation lights: Port (red) & Starboard (green) + blinking masthead beacon!
+                    ctx.globalCompositeOperation = 'lighter';
+                    const bPhase = ((t + b.seed * 3.1) % 2.1) / 2.1;
+                    const portOn = (isDay ? 0.22 : 0.52) + (bPhase < 0.34 ? Math.sin((bPhase / 0.34) * Math.PI) * 0.48 : 0);
+                    const sPhase = ((t + b.seed * 3.1 + 1.05) % 2.1) / 2.1;
+                    const stbdOn = (isDay ? 0.22 : 0.52) + (sPhase < 0.34 ? Math.sin((sPhase / 0.34) * Math.PI) * 0.48 : 0);
+                    const navR = isDay ? 3.4 : 6.2;
+                    ctx.globalAlpha = portOn * (isDay ? 0.55 : 0.92);
+                    ctx.drawImage(spriteGlowRed, sx + bowDir * 5.2 - navR, by - 4.2 - navR, navR * 2, navR * 2);
+                    ctx.globalAlpha = stbdOn * (isDay ? 0.55 : 0.92);
+                    ctx.drawImage(spriteGlowEmerald, sx + bowDir * 5.2 - navR, by + 1.4 - navR, navR * 2, navR * 2);
+
+                    const mPhase = ((t + b.seed * 5.7) % (isSail ? 2.3 : 1.75)) / (isSail ? 2.3 : 1.75);
+                    if (mPhase < 0.26) {
+                        const mEnv = Math.sin((mPhase / 0.26) * Math.PI);
+                        const mr = isDay ? 4.2 : 8.0;
+                        const mastY = by - (isSail ? 19.5 : 11.5);
+                        ctx.globalAlpha = mEnv * (isDay ? 0.72 : 0.96);
+                        ctx.drawImage(isSail ? spriteGlowWhite : spriteGlowAmber, sx - mr, mastY - mr, mr * 2, mr * 2);
+                    }
                     ctx.restore();
 
                     // Tugboat emits subtle drifting chimney smoke puffs
@@ -4411,16 +4443,26 @@
                     drawAtlasSprite(ctx, sprName, 0, drawH * 0.5, drawH, isDay, flipX);
                     ctx.restore();
 
-                    // Optical relay strobe & glowing status LED
-                    if (strobe) {
-                        const br = isDay ? 3.8 : 8.5;
-                        ctx.globalCompositeOperation = 'lighter';
-                        ctx.globalAlpha = isDay ? 0.65 : 0.90;
-                        ctx.drawImage(spriteGlowWhite, d.x - br, d.y + bob - 1.2 - br, br * 2, br * 2);
-                    } else if (!isDay) {
-                        ctx.globalCompositeOperation = 'lighter';
-                        ctx.globalAlpha = 0.68;
-                        ctx.drawImage(spriteGlowEmerald, d.x - 4.5, d.y + bob - 4.5, 9, 9);
+                    // Realistic aviation navigation lights: alternating Port (Red) & Starboard (Green) + White Double-Strobe!
+                    ctx.globalCompositeOperation = 'lighter';
+                    const pRed = ((t + d.phase) % 1.15) / 1.15;
+                    const pGrn = ((t + d.phase + 0.575) % 1.15) / 1.15;
+                    const redEnv = 0.25 + (pRed < 0.36 ? Math.sin((pRed / 0.36) * Math.PI) * 0.75 : 0);
+                    const grnEnv = 0.25 + (pGrn < 0.36 ? Math.sin((pGrn / 0.36) * Math.PI) * 0.75 : 0);
+                    const wingR = isDay ? 4.2 : 7.2;
+                    const dyBody = d.y + bob - 1.2;
+                    ctx.globalAlpha = redEnv * (isDay ? 0.75 : 0.96);
+                    ctx.drawImage(spriteGlowRed, d.x - dir * 5.8 - wingR, dyBody - wingR, wingR * 2, wingR * 2);
+                    ctx.globalAlpha = grnEnv * (isDay ? 0.75 : 0.96);
+                    ctx.drawImage(spriteGlowEmerald, d.x + dir * 5.8 - wingR, dyBody - wingR, wingR * 2, wingR * 2);
+
+                    const pStr = ((t + d.phase * 1.7) % 1.35) / 1.35;
+                    const strEnv = (pStr < 0.065) ? Math.sin((pStr / 0.065) * Math.PI)
+                        : (pStr > 0.13 && pStr < 0.195) ? Math.sin(((pStr - 0.13) / 0.065) * Math.PI) : 0;
+                    if (strEnv > 0.04) {
+                        const br = isDay ? 4.4 : 9.0;
+                        ctx.globalAlpha = strEnv * (isDay ? 0.80 : 0.96);
+                        ctx.drawImage(spriteGlowWhite, d.x - br, dyBody - br, br * 2, br * 2);
                     }
                     ctx.restore();
                     continue;
@@ -5066,10 +5108,9 @@
             }
             drawLasersAndPings(dt, isDay);
 
-            // High-altitude parallax volumetric cloud overlay + cached atmosphere + analog CRT RF grain!
+            // High-altitude parallax volumetric cloud overlay + cached atmosphere
             drawCloudOverlay(t, isDay);
             ctx.drawImage(atmoCanvas, 0, 0, width, height);
-            drawCrtAnalogGrain(t, isDay);
 
             if (!reducedMotion) {
                 requestAnimationFrame(frame);
