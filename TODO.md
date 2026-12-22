@@ -1,0 +1,246 @@
+# TODO — hearth
+
+> Task list for AI coding agents and humans. Written from the source at commit `1a69ed1`; no build or test was run while writing it.
+> Sections 1–3 are features Brandon asked for. They do not exist yet, so every route, table, and test name marked *(new)* is a proposal.
+> Section 4 comes from `FEATURE_MAP.md` §5 and the code. Some of its tasks block feature work; see the order below.
+
+## Bot workflow (verification-first)
+
+1. Read `FEATURE_MAP.md` and this `TODO.md` before changing anything.
+2. Pick **one** unchecked task (the smallest useful slice). Check its "Needs" line, then write a brief plan before coding.
+3. Work on a new branch. Keep the diff small and focused on that task.
+4. Run the real verification commands from `FEATURE_MAP.md` §4 and record the result:
+   - `cargo test` for every change. Run one test with `cargo test <test_name>`.
+   - `cargo run`, then open `http://127.0.0.1:3000`, for UI or sync changes. Needs network for Tor.
+   - `cargo run -- --mode lantern` for relay changes. Also needs Tor.
+   - If you could not run something, say so. Never report an unrun check as passing.
+5. Mark the task `[x]` with the date and evidence: command + result, and commit SHA. Add a row to the Run log.
+6. Update `FEATURE_MAP.md` if behavior, files, or commands changed.
+7. Open a PR for review. Never merge, never deploy, never push to `main`/`master`.
+8. Never commit secrets or runtime data: `chat.db`, `lantern.db`, `identity.key`, `mls_store.json`, `vault.salt`, `*.tmp`. Refer to environment variables by name only.
+
+**Rules that apply to every feature below**
+
+- **UI assets come in threes.** The page loads `assets/app.min.js` and `assets/style.min.css`, and gzip clients get the `.gz` copies. Update source, `.min`, and `.gz` together, then hard-refresh (assets are cached for 7 days). See M4.
+- **Schema changes** go in `init_circle_tables` (`src/circles.rs`), not `src/db.rs` or `migrations/`. `CREATE TABLE IF NOT EXISTS` will not add columns to an existing table; follow the `ALTER TABLE` pattern already in that function.
+- **New UI routes** go on `ui_app` only. Never add them to `p2p_app`, which Tor peers can reach.
+- **Render user content with `textContent`.** The CSP blocks inline scripts and external hosts.
+
+**Suggested order:** P1 → rest of section 1 → section 3 → M3 → section 2. P1 is shared by all three features. Profiles are much smaller than video, and video is blocked on M3.
+
+## 1. Add polling feature
+
+Goal: a Circle member can create a poll, vote, see results, and close it, all through the existing encrypted envelope and sync path.
+
+**Design and data model**
+
+- [ ] **P1. Add a typed payload inside the encrypted message (shared by sections 1–3).** Add an optional, `#[serde(default)]` payload field to `CircleInnerMessage` in `src/circles.rs`, and keep `content` as readable fallback text for older nodes.
+  - Keep the outer `CircleEnvelopeWire.kind` as `"app_message"`. `process_envelope` stores that literal, so a new outer kind would change the recomputed envelope ID, and Lanterns can read `kind`.
+  - Parse in two steps (e.g. `serde_json::Value` first). An unknown payload type must still be stored, because an envelope that fails JSON decoding is never recorded as known and is sent again on every sync.
+  - Verify: `cargo test`, with new tests that an old-format message still decodes and an unknown payload type falls back to `content`.
+- [ ] **P2. Define the poll events and their merge rules.** Three payloads: create, vote, close. Proposed rules, since nodes can receive events in different orders:
+  - The poll ID is the create event's `envelope_id`. Voter and closer identity come from the MLS-authenticated sender, never from a claimed name.
+  - Each vote carries a per-voter sequence number. The highest wins, with `envelope_id` as tie-break. Do not order by `client_timestamp` (one-second resolution, set by the sender) or `rowid` (differs per node).
+  - Only the poll's author can close it. The close event lists the vote envelope IDs it counted, so every node reaches the same final tally.
+  - Verify: rules written as doc comments next to the payload types and reviewed in the PR.
+- [ ] **P3. Add poll tables to `init_circle_tables`.** Proposed: `circle_polls` and `circle_poll_votes` *(new)*, keyed by `circle_id` plus poll ID.
+  - Do not add a foreign key from votes to polls, because a vote can arrive before its poll.
+  - Store votes outside `circle_messages`, so they do not use up the 200-row window (M1).
+  - Verify: `cargo test`, with a new test that runs `init_circle_tables` twice on one database.
+
+**Engine (`src/circles.rs`)** — Needs: P1–P3
+
+- [ ] **P4. Add create, vote, and close methods to `CircleEngine`.** Extract the shared encrypt/pad/store steps from `send_message` rather than copying them.
+  - Write the sender's own event to the local tables at send time, as `send_message` does. A node cannot decrypt its own MLS messages later.
+  - Validate question length, option count, and option index, and cap totals so events stay in a small padding bucket.
+  - Verify: `cargo test`, with new tests for valid and invalid input.
+- [ ] **P5. Apply received poll events in `process_envelope`.** Keep the existing check that `author_peer_id` matches the MLS sender. Hold votes for unknown polls without counting them, and ignore closes from anyone but the author.
+  - Verify: new two- and three-engine tests using `make_engine` and `mem_pool`: a vote arriving before its poll, a changed vote, a duplicate envelope, a forged close, and the same tally from different delivery orders.
+- [ ] **P6. Tally by MLS-authenticated `peer_id`, not by `circle_members`.** Member lists do not converge (M2), so filtering votes through that table would give different totals on different nodes.
+  - Verify: extend the P5 test so one voter is missing from another node's `circle_members`.
+- [ ] **P7. Seal poll content at rest.** Seal the question, options, and vote choices with `seal_db_text`, using a distinct AAD per field.
+  - Verify: new test modeled on `circle_messages_are_encrypted_at_rest_in_sqlite_when_vault_enabled`.
+- [ ] **P8. Decide how polls interact with Bridges.** Proposed: `bridge_share_message` rejects non-text payloads, since it would otherwise forward only the fallback text.
+  - Verify: extend `bridge_share_enforces_author_shareable_consent`.
+
+**Routes (`src/main.rs`)** — Needs: P4–P6
+
+- [ ] **P9. Add UI routes on `ui_app`** *(new)*: `GET`/`POST /circles/:id/polls`, `POST /circles/:id/polls/:poll_id/vote`, `POST /circles/:id/polls/:poll_id/close`. Follow `send_circle_message_handler`. No P2P route is needed; `/api/v1/circle/sync` already carries the envelopes.
+  - Verify: `cargo test`, then create, vote, and close with `curl` against a running node.
+
+**UI (`templates/index.html`, `assets/app.js`, `assets/style.css`)** — Needs: P9
+
+- [ ] **P10. Stop `renderMessages` from rebuilding the whole feed every 2.5 s.** It clears `#message-feed` on each refresh, which would reset a half-completed vote and restart a playing video. Update rows by `envelope_id` instead. Video (V9) needs this too.
+  - Verify: manual. Select text in a message, wait 5 s, and confirm the selection survives while new messages still appear.
+- [ ] **P11. Add the create form and poll card.** Show question, options, tally, your vote, and open/closed state, with "Close poll" for the author only.
+  - State that votes are **not anonymous**: members can see who voted for what.
+  - State that results are provisional until the poll closes, because delivery follows the sync interval.
+  - Regenerate `.min` and `.gz` files.
+  - Verify: manual, in day and night themes and at a narrow width, with no CSP errors in the console.
+
+**End to end**
+
+- [ ] **P12. Handle members who join mid-poll.** They cannot decrypt earlier epochs, so they will not see polls created before they joined. Proposed for v1: document this and suggest creating a new poll.
+  - Verify: new test that a post-join member ignores a vote for an unseen poll without error.
+- [ ] **P13. Test a poll between two real nodes**, including one offline node catching up through a Lantern. UI port 3000 is hardcoded, so this needs two hosts or M15.
+  - Verify: manual; record both nodes' final tallies in the Run log.
+
+## 2. Add video sharing
+
+Goal: a member can share a short video in a Circle, and others can play it in the UI.
+
+**Why this cannot simply be a large message**
+
+| Limit today | Source | Effect on video |
+| :--- | :--- | :--- |
+| 512 KiB largest padding bucket | `PADDING_BUCKETS`, `src/circles.rs` | Roughly 380 KiB of raw video per envelope after base64 in JSON |
+| 4 MiB P2P request body | `MAX_P2P_BODY_BYTES`, `src/main.rs` | About 5 full-size envelopes per request |
+| Full history re-sent every tick | Sync worker in `main` | A few video chunks would push **every** later sync over 4 MiB, so text would stop too |
+| 200 envelopes / 16 MiB per Lantern tag | `src/lantern.rs` | About 23 full-size envelopes, shared with all messages in that epoch |
+| Default axum body limit on UI routes (2 MB) | `ui_app` sets no `DefaultBodyLimit` | Uploads need their own limit |
+
+**Design** — settle this before writing code
+
+- [ ] **V1. Write a short design and get Brandon's approval on it.** Recommended approach: send a small encrypted *manifest* through the normal envelope path (P1), and transfer the encrypted video chunks **separately**, outside `circle_envelopes`.
+  - The manifest holds a random per-file key, size, MIME type, chunk count, and a BLAKE3 hash per chunk.
+  - The alternative, video chunks as ordinary envelopes, needs no new protocol but grows the history permanently and fills Lantern quotas.
+  - Choose a maximum file size and a per-Circle storage cap.
+  - Verify: design and Brandon's decision recorded in the PR.
+- [ ] **V2. Decide how chunks travel in dark mode.** Direct Tor sync currently runs only from invitee to inviter, so a pull-only design cannot deliver an invitee's video to the inviter, and two invitees can only exchange chunks through a shared peer. The design needs push, pull, and store-and-forward, or M13 first.
+  - Verify: design covers inviter → invitee, invitee → inviter, and invitee → invitee.
+- [ ] **V3. Document the privacy costs.** Large transfers are visible as traffic bursts despite padding and cover traffic. Video files can contain location and device metadata. Eviction cannot revoke a file key already received.
+  - Verify: covered in the V1 design, with matching warning text in the UI.
+
+**Storage and at-rest encryption** — Needs: V1
+
+- [ ] **V4. Add attachment tables to `init_circle_tables`.** Proposed: `circle_attachments` (manifest, transfer state) and `circle_attachment_chunks` (BLOBs) *(new)*. Keeping chunks in `chat.db` avoids a new runtime directory that `.gitignore` would need to cover.
+  - Verify: `cargo test`, with a new store/read/delete test.
+- [ ] **V5. Seal chunks and file keys at rest.** Add a binary counterpart to `seal_db_text` in `src/vault.rs` that uses the cached `db_key`, with attachment ID and chunk index as AAD. Do not call `seal_bytes` per chunk: it runs Argon2id (64 MiB) every time.
+  - Verify: new vault tests for round trip, wrong passphrase, and swapped chunks.
+
+**Transfer** — Needs: M3, V1, V2, V4, V5
+
+- [ ] **V6. Add chunk transfer endpoints to `p2p_app`** *(new)*. Requests must be signed like `CircleBatchSyncRequest`, come from an active member, and concern an attachment in that Circle.
+  - Each request stays under `MAX_P2P_BODY_BYTES`. Transfers resume from missing chunks, and every chunk is checked against the manifest hash before storage.
+  - `tor_post_json` and `lan_post_json` read whole text responses with no size cap, so either base64-encode chunks or add a size-capped binary helper.
+  - Do not hold the `circle_engine` lock during network transfers.
+  - Verify: `cargo test`, with new tests for non-member, evicted member, wrong Circle, corrupt chunk, oversize, and resume.
+- [ ] **V7. Decide on Lantern support for attachments.** Proposed for v1: do not relay video through Lanterns, and show "waiting for a member who has this file". If they are supported later, use a separate quota so video cannot crowd out messages.
+  - Verify: the existing `zero_knowledge_lantern_relays_offline_pq_messages_and_blocks_unauthorized_tokens` test still passes.
+
+**UI and playback**
+
+- [ ] **V8. Add an upload route on `ui_app`** *(new)* with its own `DefaultBodyLimit`, chunking as it reads rather than buffering the whole file. The `multipart` axum feature is already enabled in `Cargo.toml` but unused.
+  - **Check the request `Origin`, or require a custom header.** The UI has no authentication. JSON routes require a content type that triggers a browser preflight, but a multipart form does not, so any website could post to it.
+  - Verify: `cargo test`, with new tests for size limit and foreign `Origin`, plus a manual upload.
+- [ ] **V9. Serve and play video from the local node.** Needs: P10. Add a `GET` attachment route *(new)* supporting HTTP Range requests, and play it in a `<video controls preload="metadata">` element.
+  - Same-origin URLs work under the current CSP. `blob:` URLs do not, so avoid needing them.
+  - Choose the response `Content-Type` from a fixed allowlist (e.g. MP4, WebM), never from the sender's claim. Serving sender-chosen HTML from the UI origin would be a security hole.
+  - Verify: new Range and content-type tests, plus manual play and seek in Firefox and a Chromium browser.
+- [ ] **V10. Show transfer state and require a click to download.** States: not downloaded, progress, ready, failed, unavailable. Regenerate `.min` and `.gz` files.
+  - Verify: manual, including stopping the sender mid-transfer and restarting it.
+- [ ] **V11. Add delete and storage-cap enforcement.** Deleting removes local chunks only; the UI must say other members keep their copies.
+  - Verify: new test that deletion removes the chunks and the cap rejects further downloads.
+- [ ] **V12. Test a real transfer over Tor between two nodes**, and confirm text messages keep flowing during it.
+  - Verify: manual; record file size, duration, and message delay in the Run log.
+
+## 3. Add user profiles
+
+Goal: each person has a display name, avatar, and short bio that other Circle members can see.
+
+**Where identity lives today**
+
+- `identity.key` holds the Ed25519 key. `derive_peer_id` turns its public half into the stable `peer_id`, which is embedded in each MLS credential (`PeerCredentialIdentity`) without a display name.
+- `circle_members.display_name` is set when creating or joining a Circle and never updated.
+- `localStorage` key `hearth_display_name` pre-fills the chat author field. Every message sends its own free-text `author_name`, so a member can post under any name, including someone else's.
+
+**Design and data model**
+
+- [ ] **U1. Decide the profile scope.** Recommended: one local default profile with optional per-Circle overrides. The same `peer_id` is already used in every Circle, but sharing an identical avatar and bio makes it easier for people to connect someone's Circles.
+  - Nothing is shared until the user saves and chooses which Circles receive it.
+  - Verify: decision recorded in the PR.
+- [ ] **U2. Add profile tables to `init_circle_tables`.** Proposed: `local_profile` and `circle_member_profiles`, keyed by `(circle_id, peer_id)` *(new)*.
+  - Use a separate table, not new `circle_members` columns. The join code uses `INSERT OR REPLACE` on that table, which would erase them. Profiles must also be storable for members missing from it (M2).
+  - Seal name, bio, and avatar with `seal_db_text`. Existing `display_name` columns stay plaintext, so say so in the docs.
+  - Verify: `cargo test`, with new schema and at-rest encryption tests.
+
+**Engine and sync (`src/circles.rs`)** — Needs: P1, U1, U2
+
+- [ ] **U3. Add a profile-update payload.** It carries name, bio, avatar, and an increasing version number; the highest version wins. The subject is always the MLS-authenticated sender, so nobody can edit another member's profile.
+  - Do not add profile fields to `CircleJoinRequest`, `CircleJoinResponse`, or `PeerCredentialIdentity`. Those are signed or credential formats.
+  - Verify: new two-engine tests for update, stale version, and duplicate.
+- [ ] **U4. Validate on send and on receive.** Limit name and bio length, and strip control and bidirectional-override characters. Accept only PNG, JPEG, or WebP avatars, checked by content; no SVG or remote URLs. Cap avatar size so an update fits the 64 KiB padding bucket after base64.
+  - Verify: new tests for oversize, wrong type, and invalid text. A rejected profile must still leave its envelope stored, so it is not re-sent forever.
+- [ ] **U5. Re-share profiles after someone joins.** New members cannot decrypt earlier epochs, so they would never see existing profiles. Proposed: send once per epoch that adds a member, with a random delay, since each update stays in history.
+  - Verify: new three-engine test where Carol joins late and receives Alice's profile, with no repeat sends in the same epoch.
+
+**Routes and UI** — Needs: U3, U4
+
+- [ ] **U6. Add profile routes on `ui_app`** *(new)*: `GET`/`POST /profile`, and `GET /circles/:id/profiles` for members. The default 2 MB body limit is enough for avatars.
+  - Verify: `cargo test`, plus a manual `curl` read and write.
+- [ ] **U7. Add a profile editor.** Resize the avatar in the browser with a canvas, which also drops photo metadata. The CSP allows `data:` images but not `blob:`, so load the file with `FileReader` or `createImageBitmap`. Regenerate `.min` and `.gz` files.
+  - Verify: manual, with a large photo that has location metadata; confirm the stored image has none.
+- [ ] **U8. Move the display name from `localStorage` to the profile.** Pre-fill the profile once from `hearth_display_name`, then use it for the create, join, and chat forms.
+  - Verify: manual, with an existing `hearth_display_name` and with a fresh browser profile.
+- [ ] **U9. Show profiles in messages and the Members panel.** Look them up by `author_peer_id`, falling back to `author_name`. Always show the short peer ID and verified state near the name, because names are not unique and can be copied.
+  - A name change must not clear or grant `verified`; Safety Numbers depend on keys, not names.
+  - Verify: manual, with two members using the same name, plus a new test that a profile update leaves `verified` unchanged.
+- [ ] **U10. Document profile privacy** in `README.md` and `FEATURE_MAP.md`: who receives a profile, what is sealed at rest, and that clearing a profile does not delete copies others already have.
+  - Verify: docs match the merged behavior.
+
+## 4. Known issues & maintenance
+
+All fixes below are proposals. "Blocks" marks tasks that feature work depends on.
+
+**Sync and data**
+
+- [ ] **M1. Return the newest messages from `list_messages`.** It uses `ORDER BY rowid ASC LIMIT 200`, so message 201 onward never reaches the UI. Proposed: select the newest 200, return them oldest-first, and add a "load older" cursor later.
+  - Verify: new test with 201 messages; `cargo test`.
+- [ ] **M2. Make member lists converge after remote commits.** `process_envelope` updates the epoch but not `circle_members`. As a result, sync requests from members added by someone else are rejected, and remote evictions are not marked. Proposed: after `merge_staged_commit`, compare the table with `group.members()`, whose credentials give peer ID, onion address, and key.
+  - The credential has no display name or voucher. Use a placeholder name until a profile arrives (U3), and treat the authenticated committer as `vouched_by`.
+  - Verify: extend `member_vouch_join_epoch_forward_secrecy_and_eviction` to check Alice's list after Bob adds Carol, and Bob's list after Alice evicts Carol.
+- [ ] **M3. Send only missing envelopes, in batches under 4 MiB. (Blocks section 2.)** The worker sends full local history every tick; once that passes `MAX_P2P_BODY_BYTES`, the peer rejects the whole request. Proposed: exchange `known_envelope_ids` first, then send only what is missing. Also page the responses and Lantern pushes.
+  - Preserve order, because commits must be applied in sequence.
+  - Stop re-sending envelopes a peer can never decrypt, such as those from before it joined.
+  - Verify: new test syncing over 4 MiB of history in several requests, each under the limit.
+- [ ] **M4. Add a documented way to regenerate `.min` and `.gz` assets. (Blocks reliable UI work.)** The minifier used is not recorded in the repo. Agree on the tool with Brandon first, since the project avoids extra dependencies.
+  - Verify: run it on unchanged sources, confirm the UI still works, and add the command to `FEATURE_MAP.md` §4.
+- [ ] **M5. Check whether messages sent during a membership change are lost.** The MLS configs in `create_circle` and `complete_join` do not set a past-epoch window, and nothing handles two members committing at once. Confirm the OpenMLS 0.9 defaults and write a test before proposing a fix. Keeping old epoch keys weakens forward secrecy.
+  - Verify: new test that delivers an epoch N message after the commit to N+1, and one with two competing commits.
+
+**Privacy and security**
+
+- [ ] **M6. Restore cover padding for Circles with history.** `sign_batch_sync_request` pads only when `envelopes` is empty, but the worker passes full history. M3 may resolve this, so do it afterward.
+  - Verify: extend `batched_cover_sync_signs_and_verifies_idle_cover_padding` with a Circle that has messages but nothing new to send.
+- [ ] **M7. Stop exposing the real `circle_id` to Lanterns, or correct the docs.** Pushed envelopes include `circle_id`, `epoch`, `kind`, and `parents` in the clear, contrary to comments in `src/lantern.rs` and `src/circles.rs`. The relay uses those fields to check envelope IDs, so a fix changes the wire format and needs a versioned design.
+  - Verify: extend the Lantern test to assert that `lantern_store.envelope_json` does not contain the `circle_id`.
+- [ ] **M8. Decide who may evict, and enforce it.** The UI hides "Evict" for stewards, but `remove_member` has no role check. A local check alone does not stop a modified node, so receivers would also need to validate commits.
+  - Verify: new test for the chosen policy.
+- [ ] **M9. Limit Tor revocation to one Circle.** `revoke_peer_clients` matches on `peer_id` alone, so eviction from one Circle removes that peer's access for all shared Circles.
+  - Verify: extend `authorize_bind_and_revoke_persists_in_sqlite` with a peer in two Circles.
+- [ ] **M10. Cover the join response's member list with its signature.** `CircleJoinResponse::canonical_bytes` omits `members`, which `complete_join` stores as received. Proposed: check each entry against the MLS group's credentials, which avoids a wire format change.
+  - Verify: new test that a join response with an altered member key is rejected.
+- [ ] **M11. Consider `Host` and `Origin` checks on the UI router.** It has no authentication and `security_headers` checks neither, which leaves DNS rebinding as a possible risk. V8 needs the `Origin` part.
+  - Verify: new tests that local requests pass and foreign `Host`/`Origin` values are rejected.
+- [ ] **M12. Ignore vault temp files.** `write_secret_file` stages to `identity.tmp` and `mls_store.tmp`, which `.gitignore` does not cover.
+  - Verify: `git check-ignore identity.tmp mls_store.tmp` prints both names.
+- [ ] **M13. Design two-way reachability in dark mode.** Only inviters issue discovery keys, so inviters and other members cannot reach an invitee directly. Proposed: exchange client keys through an encrypted payload (P1) after joining.
+  - Verify: design reviewed first, then a manual test between two real nodes with `HEARTH_RESTRICTED_DISCOVERY` at its default.
+
+**Cleanup and developer experience**
+
+- [ ] **M14. Remove dead database code, with Brandon's approval.** `src/db.rs` is not compiled, and `migrations/` is referenced only by it. Update the `README.md` layout and `FEATURE_MAP.md` too.
+  - Verify: `cargo test`, and a search for `db.rs` and `migrations/` finds no stale references.
+- [ ] **M15. Make the UI port configurable.** Port 3000 is hardcoded, so two full nodes cannot run on one host, which makes P13 and V12 harder. Keep the bind address fixed at `127.0.0.1`.
+  - Verify: manual, running two nodes from separate working directories.
+- [ ] **M16. Add versions to asset URLs.** Assets are cached for 7 days under fixed names, so users can keep running old JavaScript after an update.
+  - Verify: manual; change an asset and confirm a normal reload picks it up.
+- [ ] **M17. Correct stale docs.** `README.md` still mentions `encryption.key`, which no current code creates, and tests for "signed identity cards" that are not in the current suite.
+  - Verify: every file and feature named in `README.md` exists in the code.
+- [ ] **M18. Decide what to do with unused surface area.** Nothing in the repo calls `POST /api/v1/circle/envelope`, `lanterns.auth_credential` is stored but unused, `steward_only` is checked but never set, and attached Lanterns cannot be detached. For each: finish it, remove it, or document it.
+  - Verify: `cargo test`, and `FEATURE_MAP.md` matches the outcome.
+
+## Run log
+
+| Date | Task | Branch / PR | Verification | Notes |
+| :--- | :--- | :--- | :--- | :--- |

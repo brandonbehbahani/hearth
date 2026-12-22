@@ -1,0 +1,132 @@
+# FEATURE_MAP — hearth
+
+> Written from the source at commit `1a69ed1`. Where `README.md` and the code disagree, this file follows the code and says so.
+> No build or test was run while writing it; commands come from `Cargo.toml` and `README.md`.
+
+## 1. Overview & Architecture
+
+Hearth is a single Rust binary (axum + SQLite + embedded Arti Tor) for small, invite-only encrypted groups called **Circles**. Group encryption is OpenMLS with a hybrid post-quantum ciphersuite; each node publishes a Tor v3 onion service and serves a vanilla-JS web UI on localhost only. Sending a message only stores it locally: a background worker delivers it on a fixed interval over Tor, optional Lantern relays, and optional LAN. The same binary can instead run as a headless **Lantern** store-and-forward relay.
+
+```text
+Browser ──► UI router 127.0.0.1:3000 ──► CircleEngine (Mutex) ──► chat.db (SQLite)
+            (/, /circles/*, /bridges/*)        │                  mls_store.json, identity.key (Vault)
+                                               ▼
+                              sync worker, every 30 s by default
+                               │ Tor: members │ Tor: Lanterns │ LAN: TCP peers (opt-in)
+                               ▼              ▼               ▼
+Remote node: onion service ──► P2P router (ephemeral port) /api/v1/circle/{join,envelope,sync}
+Lantern:     onion service ──► relay router               /api/v1/lantern/{push,pull} ──► lantern.db
+```
+
+## 2. Feature Map
+
+Names in the Verification column are Rust tests, all run by `cargo test`. "Manual" means no automated test covers it.
+
+| Feature | Entry Point (Route / CLI / Contract / UI) | Key Files & Symbols | State / Data / External Deps | Verification |
+| :--- | :--- | :--- | :--- | :--- |
+| Node startup and router isolation | `cargo run`; UI on `127.0.0.1:3000`, P2P on an ephemeral port | `src/main.rs`: `main`, `init_db`, `AppState`, `security_headers`, `shutdown_signal` | `chat.db`; Tor network via `arti-client` | Manual (needs Tor) |
+| Create / list Circles | `GET`, `POST /circles`; "Create Circle" form | `src/circles.rs`: `CircleEngine::create_circle`, `list_circles`, `list_members`, `CIRCLE_CIPHERSUITE` | Tables `circles`, `circle_members`; OpenMLS | `member_vouch_join_epoch_forward_secrecy_and_eviction` |
+| MemberVouch invites (single-use, signed, expiring) | `POST /circles/:id/invite`; "Issue Vouch Invite" | `src/circles.rs`: `CircleInvite`, `create_invite`, `derive_invite_id`; `src/main.rs`: `create_circle_invite_handler` | Table `circle_invites` (hashed secret); 24 h default TTL; `hearth://circle-invite/v1/` URI | `multi_circle_isolation_and_invite_tampering_rejected` |
+| Join a Circle | `POST /circles/join` → remote `POST /api/v1/circle/join` | `src/circles.rs`: `build_join_request`, `accept_join_request`, `complete_join`; `src/main.rs`: `join_circle_handler`, `p2p_circle_join` | MLS KeyPackage / Welcome; Tor | `member_vouch_join_epoch_forward_secrecy_and_eviction` (engine only, no Tor) |
+| Encrypted messaging | `GET`, `POST /circles/:id/messages`; chat form | `src/circles.rs`: `send_message`, `process_envelope`, `list_messages`, `pad_to_bucket`, `compute_envelope_id` | Tables `circle_envelopes`, `circle_messages` | `padding_buckets_roundtrip_and_hide_exact_length`, `multi_circle_isolation_and_invite_tampering_rejected` |
+| Batched sync and cover padding | Background worker → `POST /api/v1/circle/sync` | `src/main.rs`: worker in `main`, `tor_post_json`, `p2p_circle_sync`; `src/circles.rs`: `sign_batch_sync_request`, `handle_batch_sync` | `HEARTH_SYNC_INTERVAL_SECS`, `HEARTH_COVER_TRAFFIC` | `batched_cover_sync_signs_and_verifies_idle_cover_padding` |
+| Direct envelope ingest | `POST /api/v1/circle/envelope` (P2P) | `src/main.rs`: `p2p_circle_envelope` | Served, but nothing in this repo calls it | Manual |
+| Member eviction | `POST /circles/:id/remove`; "Evict" button | `src/circles.rs`: `remove_member`; `src/tor_auth.rs`: `revoke_peer_clients` | New MLS epoch; `circle_members.status` | `member_vouch_join_epoch_forward_secrecy_and_eviction`, `authorize_bind_and_revoke_persists_in_sqlite` |
+| Safety Numbers and verified flag | `GET /circles/:id/members/:peer_id/safety-number`, `POST /circles/:id/members/:peer_id/verify` | `src/qr.rs`: `compute_safety_number`, `safety_number_with_qr`; `src/circles.rs`: `member_safety_number`, `set_member_verified` | `circle_members.verified` (local only) | `safety_number_is_symmetric_and_detects_key_substitution` |
+| QR codes (invites, intros, safety numbers) | Returned as `qr_svg_data_uri` in JSON | `src/qr.rs`: `render_qr_svg_data_uri` | `qrcode` crate; needs CSP `img-src data:` | `renders_valid_svg_data_uri_qr_code` |
+| Bridge: Vouched Introduction | `POST /bridges/introduction`, `POST /bridges/verify-introduction` | `src/bridges.rs`: `VouchedIntroduction`; `src/circles.rs`: `create_vouched_introduction` | `hearth://bridge-intro/v1/` URI; 7-day default TTL. Verifies a vouch; does not admit anyone | `vouched_introduction_uri_roundtrip_and_tamper_detection` |
+| Bridge: consent-gated share | `POST /circles/:id/bridge-share`; "Bridgeable" checkbox, "Bridge →" select | `src/bridges.rs`: `BridgeShareAttestation`; `src/circles.rs`: `bridge_share_message` | Requires `circle_messages.shareable` | `bridge_share_enforces_author_shareable_consent` |
+| Lantern relay daemon | `cargo run -- --mode lantern` or `HEARTH_MODE=lantern`; `POST /api/v1/lantern/push`, `/pull` | `src/main.rs`: `run_lantern_relay`; `src/lantern.rs`: `is_lantern_mode`, `handle_lantern_push`, `handle_lantern_pull`, `prune_expired` | `lantern.db`: `lantern_mailboxes`, `lantern_store`; 14-day TTL, 200 envelopes / 16 MiB per tag | `zero_knowledge_lantern_relays_offline_pq_messages_and_blocks_unauthorized_tokens` |
+| Attach Lantern to a Circle | `GET`, `POST /circles/:id/lanterns`; "Lanterns" panel | `src/lantern.rs`: `attach_lantern_to_circle`, `list_circle_lanterns`; `src/circles.rs`: `export_lantern_credentials` | Table `lanterns`. No detach route | Credentials: same Lantern test. Attach/list: manual |
+| Tor Restricted Discovery ("dark" mode) | On by default; `HEARTH_RESTRICTED_DISCOVERY` | `src/tor_auth.rs`: `build_onion_service_config`, `authorize_client`, `reload_onion_service_auth`, `install_client_discovery_secret` | Table `tor_authorized_clients`; Arti keystore | `generates_valid_descriptor_x25519_and_builds_restricted_config`, `authorize_bind_and_revoke_persists_in_sqlite` |
+| Tor bridges / pluggable transports | `HEARTH_TOR_BRIDGES`, `HEARTH_TOR_PT_OBFS4`, `HEARTH_TOR_PT_SNOWFLAKE` | `src/tor_auth.rs`: `build_tor_client_config_from_env`, `build_tor_client_config` | External `obfs4` / `snowflake` client binaries | `tor_client_config_parses_obfs4_bridge_lines` |
+| LAN off-grid sync (opt-in) | `HEARTH_LAN_SYNC=1`; UDP multicast `239.255.77.77:5354` | `src/lan.rs`: `LanBeacon`, `LanPeerCache`, `spawn_lan_listener`, `broadcast_lan_beacon`, `lan_post_json` | In-memory peer cache, 90 s TTL | `lan_beacon_records_only_other_peers_matching_blinded_tags` (cache only) |
+| At-rest vault | `HEARTH_PASSPHRASE` | `src/vault.rs`: `Vault`, `seal_bytes`, `open_bytes`, `seal_db_text`, `open_db_text`; `src/main.rs`: `get_or_create_identity` | `identity.key`, `mls_store.json`, `vault.salt`, `circle_messages.content` | `seal_open_roundtrip_and_wrong_passphrase_rejected`, `db_text_encryption_binds_envelope_aad_and_fails_closed`, `circle_messages_are_encrypted_at_rest_in_sqlite_when_vault_enabled` |
+| Web UI | `GET /`, `/assets/*` | `templates/index.html`, `src/main.rs`: `IndexTemplate`; `assets/app.js`: `refreshCircles`, `selectCircle`, `renderMessages` | Polls messages every 2.5 s, Circles every 5 s; `localStorage` keys `hearth_display_name`, `hearth_theme_mode`, `hearth_glitch_mode` | Manual |
+| Animated flyover background | `#hearth-flyover` canvas; `MODE` and `GLITCH` buttons | `assets/flyover_gl.js` (WebGL2), `assets/flyover.js` (Canvas 2D fallback) | `assets/sprites/`; `hearth-theme-change` event; `prefers-reduced-motion` | Manual |
+
+## 3. Repository Layout
+
+```text
+.
+├── Cargo.toml / Cargo.lock     # Single crate `hearth`, edition 2021; no custom features or bins
+├── README.md                   # User guide, env var table, endpoint list
+├── src/
+│   ├── main.rs                 # Startup, routers, HTTP handlers, sync worker, Lantern daemon, shared hex/onion helpers
+│   ├── circles.rs              # Core: schema, MLS engine, invites, join, envelopes, messages, sync
+│   ├── lantern.rs              # Relay storage and auth, plus client-side Lantern records
+│   ├── bridges.rs              # Signed introductions and share attestations
+│   ├── lan.rs                  # Multicast discovery and LAN HTTP client
+│   ├── tor_auth.rs             # Onion client authorization and Tor bridge config
+│   ├── vault.rs                # Argon2id + ChaCha20-Poly1305 at-rest encryption
+│   ├── qr.rs                   # QR SVGs and Safety Numbers
+│   └── db.rs                   # NOT COMPILED: no `mod db` in main.rs
+├── migrations/
+│   └── 20240101000000_initial_schema.sql   # Legacy schema, referenced only by db.rs
+├── templates/
+│   └── index.html              # Askama template, compiled into the binary
+└── assets/                     # Served from disk at runtime
+    ├── app.js, flyover.js, flyover_gl.js, style.css    # Editable sources
+    ├── *.min.js, style.min.css                         # Committed minified copies (what the page loads)
+    ├── *.gz                                            # Committed gzip copies (served to gzip clients)
+    └── sprites/                # hearth_atlas.webp, hearth_ground.webp
+```
+
+Created at runtime in the working directory, not in git: `chat.db`, `lantern.db`, `identity.key`, `mls_store.json`, `vault.salt`.
+
+## 4. Build, Test & Verification Commands
+
+`README.md` documents these three commands. The repo has no CI workflows, `package.json`, Makefile, or lint/format config.
+
+```bash
+# Unit + in-memory SQLite tests (20 test functions across 8 modules). No live Tor or browser coverage.
+cargo test
+
+# Build and run a full node. Needs network for Tor bootstrap; then open http://127.0.0.1:3000
+cargo run
+
+# Build and run the headless Lantern relay. Also needs Tor; prints its .onion address
+cargo run -- --mode lantern
+```
+
+- Append a test name to run one, e.g. `cargo test bridge_share_enforces_author_shareable_consent`.
+- `README.md` states Rust 1.91+; neither `Cargo.toml` nor a toolchain file enforces it.
+- There is no command to regenerate the minified or gzipped assets (see §5).
+
+**Environment variables** (all optional): `HEARTH_PASSPHRASE`, `HEARTH_RESTRICTED_DISCOVERY`, `HEARTH_COVER_TRAFFIC`, `HEARTH_SYNC_INTERVAL_SECS` (clamped to 5–300), `HEARTH_LAN_SYNC`, `HEARTH_TOR_BRIDGES`, `HEARTH_TOR_PT_OBFS4`, `HEARTH_TOR_PT_SNOWFLAKE`, `HEARTH_MODE`, `RUST_LOG`.
+
+## 5. Known Gotchas & Invariants
+
+**Editing and running**
+
+- **Editing `assets/app.js` alone changes nothing in the browser.** `templates/index.html` loads the `.min` files, and `ServeDir::precompressed_gzip` prefers their `.gz` copies. Update source, `.min`, and `.gz` together; the minifier used is not recorded in the repo.
+- Assets are sent with a 7-day `Cache-Control` and unversioned URLs, so hard-refresh after changes.
+- Run from the repo root: `assets/`, the databases, and key files all use paths relative to the working directory. Template edits need a rebuild; asset edits do not.
+- UI port 3000 is hardcoded, so two full nodes cannot run on one host without a code change.
+- **Schema changes belong in the `init_*_tables` functions** in `src/circles.rs`, `src/tor_auth.rs`, and `src/lantern.rs`. `src/db.rs` and `migrations/` are dead code.
+- CSP is `script-src 'self'`: no inline scripts or CDNs. Render user content with `textContent`, as `assets/app.js` does.
+
+**Security invariants**
+
+- Never add UI routes to the P2P router. Tor streams are forwarded only to the P2P port, and the UI has no authentication of its own.
+- `HEARTH_LAN_SYNC=1` binds the P2P listener to `0.0.0.0`, exposing all `/api/v1/circle/*` routes on the local network.
+- `canonical_bytes()` layouts, `*_DOMAIN` strings, and `compute_envelope_id` are wire formats. Changing them breaks signatures and IDs between versions.
+- `process_envelope` must keep checking the envelope hash and that the inner `author_peer_id` matches the MLS sender.
+- Call `HearthMlsProvider::persist` after any MLS state change; group state lives in memory until then.
+- **Keep `vault.salt` with `chat.db`.** If it is missing, a new salt is generated and existing sealed messages can no longer be decrypted. Key files embed their own salt.
+- Only message content and key files are sealed. Circle names, member names, onion addresses, and Lantern records stay plaintext in `chat.db`. Without `HEARTH_PASSPHRASE`, everything is plaintext.
+- `Vault::write_secret_file` stages to `identity.tmp` / `mls_store.tmp`, which `.gitignore` does not cover. Do not commit one left by a crash.
+- `encryption.key` appears in `README.md` and `.gitignore`, but no current code creates it.
+
+**Behaviour that differs from what you might expect**
+
+- **Lanterns can see the real `circle_id`.** The mailbox tag is blinded, but the pushed `CircleEnvelopeWire` includes `circle_id`, `epoch`, `kind`, and `parents`, and is stored as JSON. Message content stays encrypted. This contradicts the "never learns" comments in `src/lantern.rs` and `src/circles.rs`.
+- **Cover padding is only added when a Circle has no stored envelopes.** The worker passes the full local history on every tick, so `envelopes.is_empty()` is false after the first message or commit.
+- **Sync resends full history each tick**, against a 4 MiB P2P body limit (`MAX_P2P_BODY_BYTES`). Large Circles will eventually exceed it.
+- **`list_messages` returns the oldest 200 messages** (`ORDER BY rowid ASC LIMIT 200`), so later ones never reach the UI.
+- **Member lists do not converge.** Processing a remote commit updates the epoch but not `circle_members`. Existing members therefore do not record someone another member added, reject that person's sync requests, and do not mark remote evictions.
+- In dark mode, only inviters issue discovery keys, to their invitees. Nothing gives the inviter or other members a key for the invitee's onion, so direct Tor sync runs from invitee to inviter.
+- Eviction calls `revoke_peer_clients` by `peer_id` alone, so it removes that peer's Tor access for every Circle shared with this node.
+- `remove_member` has no role check. The UI hides "Evict" for stewards, but the route does not enforce it. `steward_only` is checked when inviting, but no code path sets that policy.
+- Lantern tags and tokens change with each MLS epoch. A member who missed a commit still derives the old tag, so may need a direct peer sync to catch up.
+- `lanterns.auth_credential` is stored but unused; relay auth uses the MLS-derived token.
