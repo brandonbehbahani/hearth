@@ -85,9 +85,9 @@ Goal: a Circle member can create a poll, vote, see results, and close it, all th
 - [ ] **P13. Test a poll between two real nodes**, including one offline node catching up through a Lantern. UI port 3000 is hardcoded, so this needs two hosts or M15.
   - Verify: manual; record both nodes' final tallies in the Run log.
 
-## 2. Add video sharing
+## 2. Add larger file & media sharing (in-interface playback)
 
-Goal: a member can share a short video in a Circle, and others can play it in the UI.
+Goal: a member can share larger files and media (video, audio, images, and general files) in a Circle, and playable media (video, audio, images) must play/render directly inside the Hearth interface rather than requiring external downloads.
 
 **Why this cannot simply be a large message**
 
@@ -133,16 +133,19 @@ Goal: a member can share a short video in a Circle, and others can play it in th
 - [ ] **V8. Add an upload route on `ui_app`** *(new)* with its own `DefaultBodyLimit`, chunking as it reads rather than buffering the whole file. The `multipart` axum feature is already enabled in `Cargo.toml` but unused.
   - **Check the request `Origin`, or require a custom header.** The UI has no authentication. JSON routes require a content type that triggers a browser preflight, but a multipart form does not, so any website could post to it.
   - Verify: `cargo test`, with new tests for size limit and foreign `Origin`, plus a manual upload.
-- [ ] **V9. Serve and play video from the local node.** Needs: P10. Add a `GET` attachment route *(new)* supporting HTTP Range requests, and play it in a `<video controls preload="metadata">` element.
+- [ ] **V9. Serve and play larger media directly inside the Hearth interface.** Needs: P10. Add a `GET` attachment route *(new)* supporting HTTP Range requests (`206 Partial Content`, `Accept-Ranges: bytes`) so larger video and audio files stream and seek smoothly inside the Hearth UI (`<video controls preload="metadata">`, `<audio controls preload="metadata">`, inline `<img>` preview, and safe download link for non-media files).
   - Same-origin URLs work under the current CSP. `blob:` URLs do not, so avoid needing them.
-  - Choose the response `Content-Type` from a fixed allowlist (e.g. MP4, WebM), never from the sender's claim. Serving sender-chosen HTML from the UI origin would be a security hole.
-  - Verify: new Range and content-type tests, plus manual play and seek in Firefox and a Chromium browser.
+  - Choose the response `Content-Type` from a fixed safe allowlist (e.g., MP4, WebM, MP3, Ogg, WAV, PNG, JPEG, WebP, GIF; `application/octet-stream` + `Content-Disposition: attachment` for arbitrary files), never from the sender's claim. Serving sender-chosen HTML/SVG inline from the UI origin would be a security hole.
+  - Keep playback state alive across feed polls (P10) so active video/audio never resets mid-playback.
+  - Verify: new Range, content-type allowlist, and attachment disposition tests, plus manual play/seek of a larger video and audio file inside the Hearth UI in Firefox and Chromium.
 - [ ] **V10. Show transfer state and require a click to download.** States: not downloaded, progress, ready, failed, unavailable. Regenerate `.min` and `.gz` files.
   - Verify: manual, including stopping the sender mid-transfer and restarting it.
 - [ ] **V11. Add delete and storage-cap enforcement.** Deleting removes local chunks only; the UI must say other members keep their copies.
   - Verify: new test that deletion removes the chunks and the cap rejects further downloads.
-- [ ] **V12. Test a real transfer over Tor between two nodes**, and confirm text messages keep flowing during it.
-  - Verify: manual; record file size, duration, and message delay in the Run log.
+- [ ] **V12. Test a real larger file/media transfer over Tor between two nodes**, play the received media directly inside Hearth's interface, and confirm text messages keep flowing during transfer.
+  - Verify: manual; record file size, media type, duration, playback check, and message delay in the Run log.
+- [ ] **V13. Support multi-megabyte / larger file sizes end-to-end.** Needs: V1, V6, V8, V9. Raise and document the target max file size (larger than short clips), verify streaming disk/SQLite chunk reads so memory stays bounded during upload, transfer, and Range playback, and add progress + pause/resume controls in the UI.
+  - Verify: `cargo test` with a multi-MB fixture (verifying bounded memory and chunk resume), plus manual upload and in-interface playback.
 
 ## 3. Add user profiles
 
