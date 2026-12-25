@@ -484,6 +484,12 @@ pub struct CircleMessageRecord {
     pub client_timestamp: String,
     pub epoch: i64,
     pub shareable: bool,
+    /// Typed payload the message arrived (or was sent) with. In-memory only: it is not stored
+    /// in `circle_messages` or serialized to the UI, so it is always `None` on rows read back
+    /// from the database. A feature that needs its payload later must persist it itself.
+    #[serde(skip)]
+    #[sqlx(skip)]
+    pub payload: Option<Box<InnerPayload>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -546,14 +552,81 @@ impl CircleJoinResponse {
     }
 }
 
-/// Encrypted payload inside MLS ApplicationMessage.
+/// Optional typed extension of a Circle message: `{"type": "...", "body": ...}`.
+///
+/// It travels inside the MLS ciphertext, so the outer `CircleEnvelopeWire.kind` stays
+/// `"app_message"` and relays cannot tell which feature a message belongs to.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct InnerPayload {
+    #[serde(rename = "type")]
+    pub payload_type: String,
+    #[serde(default)]
+    pub body: serde_json::Value,
+}
+
+// P1 adds the shared format only; the features that build and read payloads come later.
+#[cfg_attr(not(test), allow(dead_code))]
+impl InnerPayload {
+    pub fn new<T: Serialize>(payload_type: &str, body: &T) -> Result<Self, String> {
+        if payload_type.is_empty() {
+            return Err("payload type cannot be empty".into());
+        }
+        Ok(Self {
+            payload_type: payload_type.to_string(),
+            body: serde_json::to_value(body).map_err(|e| format!("serialize payload: {e}"))?,
+        })
+    }
+
+    /// Decode the body as `T` if this payload is of type `expected_type`.
+    /// `Ok(None)` means a different type; `Err` means the right type with an invalid body.
+    pub fn body_as<T: serde::de::DeserializeOwned>(
+        &self,
+        expected_type: &str,
+    ) -> Result<Option<T>, String> {
+        if self.payload_type != expected_type {
+            return Ok(None);
+        }
+        T::deserialize(&self.body)
+            .map(Some)
+            .map_err(|e| format!("invalid {expected_type} payload: {e}"))
+    }
+}
+
+/// Encrypted payload inside MLS ApplicationMessage. Decode with [`CircleInnerMessage::decode`].
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct CircleInnerMessage {
     author_peer_id: String,
     author_name: String,
+    /// Always readable text: the whole message, or the fallback shown by nodes that do not
+    /// understand `payload`.
     content: String,
     client_timestamp: String,
     shareable: bool,
+    /// Omitted when absent, so plain text messages keep their original encoding.
+    /// Skipped by the derived `Deserialize`; `decode` fills it in.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    payload: Option<InnerPayload>,
+}
+
+impl CircleInnerMessage {
+    /// Decode in two steps so that no `payload` value can make the message itself fail.
+    ///
+    /// By the time this runs, MLS has already consumed the message key, so an error here loses
+    /// the message for good and leaves the envelope unrecorded, to be re-sent on every sync.
+    /// A malformed payload is therefore dropped, leaving `content` as the fallback.
+    fn decode(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct PayloadField {
+            payload: InnerPayload,
+        }
+
+        let mut inner: Self = serde_json::from_slice(bytes)?;
+        inner.payload = serde_json::from_slice::<PayloadField>(bytes)
+            .ok()
+            .map(|field| field.payload)
+            .filter(|payload| !payload.payload_type.is_empty());
+        Ok(inner)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1403,14 +1476,26 @@ impl CircleEngine {
         content: &str,
         shareable: bool,
     ) -> Result<(CircleEnvelopeWire, CircleMessageRecord), String> {
+        self.send_message_with_payload(pool, circle_id, author_name, content, shareable, None)
+            .await
+    }
+
+    /// Like [`Self::send_message`], with an optional typed payload. `content` is still required:
+    /// it is what nodes that do not understand the payload will show.
+    async fn send_message_with_payload(
+        &mut self,
+        pool: &SqlitePool,
+        circle_id: &str,
+        author_name: &str,
+        content: &str,
+        shareable: bool,
+        payload: Option<InnerPayload>,
+    ) -> Result<(CircleEnvelopeWire, CircleMessageRecord), String> {
         let content = content.trim();
         if content.is_empty() {
             return Err("message content cannot be empty".into());
         }
 
-        let mut group = self.load_group(circle_id)?;
-        let epoch = group.epoch().as_u64();
-        let parents = self.current_tips(pool, circle_id).await;
         let client_timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
         let inner = CircleInnerMessage {
@@ -1419,23 +1504,10 @@ impl CircleEngine {
             content: content.to_string(),
             client_timestamp: client_timestamp.clone(),
             shareable,
+            payload,
         };
         let inner_json = serde_json::to_vec(&inner).map_err(|e| e.to_string())?;
-        let (padded, bucket) = pad_to_bucket(&inner_json)?;
-
-        let mls_out = group
-            .create_message(&self.provider, &self.mls_signer, &padded)
-            .map_err(|e| format!("MLS create_message failed: {e:?}"))?;
-
-        self.provider.persist()?;
-
-        let mls_bytes = mls_out
-            .tls_serialize_detached()
-            .map_err(|e| format!("MLS message serialization failed: {e:?}"))?;
-
-        let env = self
-            .store_envelope(pool, circle_id, epoch, "app_message", parents, &mls_bytes, bucket)
-            .await?;
+        let env = self.encrypt_and_store_inner(pool, circle_id, &inner_json).await?;
 
         let record = CircleMessageRecord {
             envelope_id: env.envelope_id.clone(),
@@ -1444,8 +1516,9 @@ impl CircleEngine {
             author_name: inner.author_name,
             content: inner.content,
             client_timestamp,
-            epoch: epoch as i64,
+            epoch: env.epoch as i64,
             shareable,
+            payload: inner.payload.map(Box::new),
         };
 
         let sealed_content = self.seal_message_for_db(&record.content, &record.envelope_id)?;
@@ -1465,6 +1538,32 @@ impl CircleEngine {
         .map_err(|e| format!("db insert circle message failed: {e}"))?;
 
         Ok((env, record))
+    }
+
+    /// Pad and encrypt an encoded inner message in the current epoch and store its envelope.
+    async fn encrypt_and_store_inner(
+        &mut self,
+        pool: &SqlitePool,
+        circle_id: &str,
+        inner_json: &[u8],
+    ) -> Result<CircleEnvelopeWire, String> {
+        let mut group = self.load_group(circle_id)?;
+        let epoch = group.epoch().as_u64();
+        let parents = self.current_tips(pool, circle_id).await;
+        let (padded, bucket) = pad_to_bucket(inner_json)?;
+
+        let mls_out = group
+            .create_message(&self.provider, &self.mls_signer, &padded)
+            .map_err(|e| format!("MLS create_message failed: {e:?}"))?;
+
+        self.provider.persist()?;
+
+        let mls_bytes = mls_out
+            .tls_serialize_detached()
+            .map_err(|e| format!("MLS message serialization failed: {e:?}"))?;
+
+        self.store_envelope(pool, circle_id, epoch, "app_message", parents, &mls_bytes, bucket)
+            .await
     }
 
     /// Evict a member from a Circle via MLS `remove_members`, advancing the epoch
@@ -1604,7 +1703,7 @@ impl CircleEngine {
                 self.provider.persist()?;
                 let raw = app_msg.into_bytes();
                 let unpadded = unpad_from_bucket(&raw)?;
-                let inner: CircleInnerMessage = serde_json::from_slice(unpadded)
+                let inner = CircleInnerMessage::decode(unpadded)
                     .map_err(|_| "invalid inner CircleMessage JSON")?;
 
                 // Cryptographically bind inner author_peer_id to the authenticated MLS leaf sender
@@ -1632,6 +1731,7 @@ impl CircleEngine {
                     client_timestamp: inner.client_timestamp,
                     epoch: msg_epoch as i64,
                     shareable: inner.shareable,
+                    payload: inner.payload.map(Box::new),
                 };
 
                 let sealed_content = self.seal_message_for_db(&record.content, &record.envelope_id)?;
@@ -2030,6 +2130,156 @@ mod tests {
             &raw_ct,
         );
         assert!(bob.process_envelope(&bob_db, &cross_circle_env).await.is_err());
+    }
+
+    struct TwoNodes {
+        alice: CircleEngine,
+        alice_db: SqlitePool,
+        bob: CircleEngine,
+        bob_db: SqlitePool,
+        circle_id: String,
+    }
+
+    /// Alice creates a Circle and Bob joins it.
+    async fn alice_and_bob() -> TwoNodes {
+        let alice_db = mem_pool().await;
+        let bob_db = mem_pool().await;
+        let mut alice = make_engine(ALICE_ONION, 21);
+        let mut bob = make_engine(BOB_ONION, 22);
+        let circle = alice.create_circle(&alice_db, "Payloads", "Alice").await.unwrap();
+        let (invite, _) = alice
+            .create_invite(&alice_db, &circle.circle_id, 3600, None)
+            .await
+            .unwrap();
+        let req = bob.build_join_request(&invite, "Bob").unwrap();
+        let resp = alice.accept_join_request(&alice_db, &req).await.unwrap();
+        bob.complete_join(&bob_db, &invite, &resp).await.unwrap();
+        TwoNodes { alice, alice_db, bob, bob_db, circle_id: circle.circle_id }
+    }
+
+    /// Inner message JSON as another (older, newer, or buggy) node might encode it.
+    /// `payload` is raw JSON text, so tests can send values our own types cannot produce.
+    fn raw_inner_json(author_peer_id: &str, content: &str, payload: Option<&str>) -> String {
+        let payload = payload.map(|p| format!(r#","payload":{p}"#)).unwrap_or_default();
+        format!(
+            r#"{{"author_peer_id":"{author_peer_id}","author_name":"Alice","content":"{content}","client_timestamp":"2026-01-01 00:00:00","shareable":false{payload}}}"#
+        )
+    }
+
+    /// Send raw inner JSON from Alice to Bob, check that Bob records both the envelope and its
+    /// text exactly once, and return the payload Bob decoded.
+    async fn deliver_raw(nodes: &mut TwoNodes, payload: Option<&str>) -> Option<InnerPayload> {
+        let TwoNodes { alice, alice_db, bob, bob_db, circle_id } = nodes;
+        let json = raw_inner_json(alice.peer_id(), "fallback text", payload);
+        let env = alice
+            .encrypt_and_store_inner(alice_db, circle_id, json.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(env.kind, "app_message");
+
+        let decoded = match bob.process_envelope(bob_db, &env).await.unwrap() {
+            ProcessedEnvelopeOutcome::MessageStored(rec) => {
+                assert_eq!(rec.content, "fallback text");
+                rec.payload
+            }
+            other => panic!("unexpected outcome for {payload:?}: {other:?}"),
+        };
+
+        let envelopes = CircleEngine::list_envelopes(bob_db, circle_id).await.unwrap();
+        assert!(envelopes.iter().any(|e| e.envelope_id == env.envelope_id));
+        let messages = bob.list_messages(bob_db, circle_id).await.unwrap();
+        let stored: Vec<_> = messages.iter().filter(|m| m.envelope_id == env.envelope_id).collect();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].content, "fallback text");
+
+        // Recorded as known, so a re-send on the next sync is a no-op
+        assert_eq!(
+            bob.process_envelope(bob_db, &env).await.unwrap(),
+            ProcessedEnvelopeOutcome::DuplicateSkipped
+        );
+        decoded.map(|p| *p)
+    }
+
+    #[test]
+    fn plain_text_inner_message_encoding_is_unchanged_by_payload_field() {
+        let old_format = raw_inner_json("peer", "hello", None);
+        let inner = CircleInnerMessage::decode(old_format.as_bytes()).unwrap();
+        assert_eq!(inner.content, "hello");
+        assert_eq!(inner.payload, None);
+        assert_eq!(serde_json::to_string(&inner).unwrap(), old_format);
+    }
+
+    #[tokio::test]
+    async fn old_format_message_without_payload_is_stored() {
+        assert_eq!(deliver_raw(&mut alice_and_bob().await, None).await, None);
+    }
+
+    #[tokio::test]
+    async fn unknown_payload_type_falls_back_to_content_and_is_stored() {
+        let json = r#"{"type":"from-the-future/v9","body":{"x":[1,2]},"extra":1}"#;
+        let payload = deliver_raw(&mut alice_and_bob().await, Some(json)).await.unwrap();
+        assert_eq!(payload.payload_type, "from-the-future/v9");
+        assert_eq!(payload.body_as::<Vec<u8>>("some-known-type"), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn malformed_payload_falls_back_to_content_and_is_stored() {
+        let mut nodes = alice_and_bob().await;
+        let too_deep = format!("{}{}", "[".repeat(400), "]".repeat(400));
+        for payload in [
+            "null",
+            r#""just a string""#,
+            "42",
+            "[]",
+            "{}",
+            r#"{"body":{"no":"type"}}"#,
+            r#"{"type":7}"#,
+            r#"{"type":""}"#,
+            r#"{"type":"t","body":1e999}"#,
+            r#"{"type":"a"},"payload":{"type":"b"}"#, // duplicate key
+            &too_deep,
+        ] {
+            assert_eq!(deliver_raw(&mut nodes, Some(payload)).await, None, "payload: {payload}");
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_payload_round_trips_between_two_engines() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Demo {
+            title: String,
+            count: u32,
+        }
+        let demo = Demo { title: "hi".into(), count: 3 };
+        let payload = InnerPayload::new("test/demo", &demo).unwrap();
+
+        let TwoNodes { mut alice, alice_db, mut bob, bob_db, circle_id } = alice_and_bob().await;
+        let (env, sent) = alice
+            .send_message_with_payload(
+                &alice_db,
+                &circle_id,
+                "Alice",
+                "demo fallback",
+                false,
+                Some(payload.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(env.kind, "app_message");
+        assert_eq!(sent.payload.as_deref(), Some(&payload));
+
+        let ProcessedEnvelopeOutcome::MessageStored(received) =
+            bob.process_envelope(&bob_db, &env).await.unwrap()
+        else {
+            panic!("payload message was not stored");
+        };
+        assert_eq!(received.content, "demo fallback");
+        let received_payload = received.payload.as_ref().unwrap();
+        assert_eq!(received_payload.body_as::<Demo>("test/demo"), Ok(Some(demo)));
+        assert!(received_payload.body_as::<Vec<u8>>("test/demo").is_err());
+
+        // P1 does not expose the payload to the UI
+        assert!(!serde_json::to_string(&received).unwrap().contains("payload"));
     }
 
     #[tokio::test]

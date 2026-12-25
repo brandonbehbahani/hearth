@@ -1,7 +1,8 @@
 # FEATURE_MAP — hearth
 
 > Written from the source at commit `1a69ed1`. Where `README.md` and the code disagree, this file follows the code and says so.
-> No build or test was run while writing it; commands come from `Cargo.toml` and `README.md`.
+> Updated 2026-12-25 for the typed message payload and the media design draft.
+> No build or test was run while writing the original; commands come from `Cargo.toml` and `README.md`.
 
 ## 1. Overview & Architecture
 
@@ -29,6 +30,7 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 | MemberVouch invites (single-use, signed, expiring) | `POST /circles/:id/invite`; "Issue Vouch Invite" | `src/circles.rs`: `CircleInvite`, `create_invite`, `derive_invite_id`; `src/main.rs`: `create_circle_invite_handler` | Table `circle_invites` (hashed secret); 24 h default TTL; `hearth://circle-invite/v1/` URI | `multi_circle_isolation_and_invite_tampering_rejected` |
 | Join a Circle | `POST /circles/join` → remote `POST /api/v1/circle/join` | `src/circles.rs`: `build_join_request`, `accept_join_request`, `complete_join`; `src/main.rs`: `join_circle_handler`, `p2p_circle_join` | MLS KeyPackage / Welcome; Tor | `member_vouch_join_epoch_forward_secrecy_and_eviction` (engine only, no Tor) |
 | Encrypted messaging | `GET`, `POST /circles/:id/messages`; chat form | `src/circles.rs`: `send_message`, `process_envelope`, `list_messages`, `pad_to_bucket`, `compute_envelope_id` | Tables `circle_envelopes`, `circle_messages` | `padding_buckets_roundtrip_and_hide_exact_length`, `multi_circle_isolation_and_invite_tampering_rejected` |
+| Typed message payload (format only; no feature uses it yet) | None; optional `payload` inside the encrypted message | `src/circles.rs`: `InnerPayload`, `CircleInnerMessage::decode`, `send_message_with_payload` | Not stored and not sent to the UI | `typed_payload_round_trips_between_two_engines`, `unknown_payload_type_falls_back_to_content_and_is_stored`, `malformed_payload_falls_back_to_content_and_is_stored`, `old_format_message_without_payload_is_stored`, `plain_text_inner_message_encoding_is_unchanged_by_payload_field` |
 | Batched sync and cover padding | Background worker → `POST /api/v1/circle/sync` | `src/main.rs`: worker in `main`, `tor_post_json`, `p2p_circle_sync`; `src/circles.rs`: `sign_batch_sync_request`, `handle_batch_sync` | `HEARTH_SYNC_INTERVAL_SECS`, `HEARTH_COVER_TRAFFIC` | `batched_cover_sync_signs_and_verifies_idle_cover_padding` |
 | Direct envelope ingest | `POST /api/v1/circle/envelope` (P2P) | `src/main.rs`: `p2p_circle_envelope` | Served, but nothing in this repo calls it | Manual |
 | Member eviction | `POST /circles/:id/remove`; "Evict" button | `src/circles.rs`: `remove_member`; `src/tor_auth.rs`: `revoke_peer_clients` | New MLS epoch; `circle_members.status` | `member_vouch_join_epoch_forward_secrecy_and_eviction`, `authorize_bind_and_revoke_persists_in_sqlite` |
@@ -61,6 +63,8 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 │   ├── vault.rs                # Argon2id + ChaCha20-Poly1305 at-rest encryption
 │   ├── qr.rs                   # QR SVGs and Safety Numbers
 │   └── db.rs                   # NOT COMPILED: no `mod db` in main.rs
+├── docs/design/
+│   └── media-sharing.md        # DRAFT design for file and media sharing; nothing in it is implemented
 ├── migrations/
 │   └── 20240101000000_initial_schema.sql   # Legacy schema, referenced only by db.rs
 ├── templates/
@@ -79,7 +83,7 @@ Created at runtime in the working directory, not in git: `chat.db`, `lantern.db`
 `README.md` documents these three commands. The repo has no CI workflows, `package.json`, Makefile, or lint/format config.
 
 ```bash
-# Unit + in-memory SQLite tests (20 test functions across 8 modules). No live Tor or browser coverage.
+# Unit + in-memory SQLite tests (25 test functions across 8 modules). No live Tor or browser coverage.
 cargo test
 
 # Build and run a full node. Needs network for Tor bootstrap; then open http://127.0.0.1:3000
@@ -112,6 +116,7 @@ cargo run -- --mode lantern
 - `HEARTH_LAN_SYNC=1` binds the P2P listener to `0.0.0.0`, exposing all `/api/v1/circle/*` routes on the local network.
 - `canonical_bytes()` layouts, `*_DOMAIN` strings, and `compute_envelope_id` are wire formats. Changing them breaks signatures and IDs between versions.
 - `process_envelope` must keep checking the envelope hash and that the inner `author_peer_id` matches the MLS sender.
+- Decode inner messages with `CircleInnerMessage::decode`, never directly with `serde_json`: the derived `Deserialize` ignores `payload`, and `decode` ensures a bad payload cannot drop a message. MLS decrypts each envelope only once, so a feature must store its payload on receipt.
 - Call `HearthMlsProvider::persist` after any MLS state change; group state lives in memory until then.
 - **Keep `vault.salt` with `chat.db`.** If it is missing, a new salt is generated and existing sealed messages can no longer be decrypted. Key files embed their own salt.
 - Only message content and key files are sealed. Circle names, member names, onion addresses, and Lantern records stay plaintext in `chat.db`. Without `HEARTH_PASSPHRASE`, everything is plaintext.

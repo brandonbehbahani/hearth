@@ -34,10 +34,12 @@ Goal: a Circle member can create a poll, vote, see results, and close it, all th
 
 **Design and data model**
 
-- [ ] **P1. Add a typed payload inside the encrypted message (shared by sections 1–3).** Add an optional, `#[serde(default)]` payload field to `CircleInnerMessage` in `src/circles.rs`, and keep `content` as readable fallback text for older nodes.
+- [x] **P1. Add a typed payload inside the encrypted message (shared by sections 1–3).** Add an optional, `#[serde(default)]` payload field to `CircleInnerMessage` in `src/circles.rs`, and keep `content` as readable fallback text for older nodes.
   - Keep the outer `CircleEnvelopeWire.kind` as `"app_message"`. `process_envelope` stores that literal, so a new outer kind would change the recomputed envelope ID, and Lanterns can read `kind`.
   - Parse in two steps (e.g. `serde_json::Value` first). An unknown payload type must still be stored, because an envelope that fails JSON decoding is never recorded as known and is sent again on every sync.
   - Verify: `cargo test`, with new tests that an old-format message still decodes and an unknown payload type falls back to `content`.
+  - Done 2026-12-25 on `feat/media-sharing-design-p1` (see the PR for the commit SHA): `InnerPayload` and `CircleInnerMessage::decode`. `cargo test`: 25 passed, 0 failed, including 5 new tests.
+  - The payload is decoded but **not stored**, and MLS cannot decrypt an envelope twice. P3, V4, and U2 must save what they need when the message arrives.
 - [ ] **P2. Define the poll events and their merge rules.** Three payloads: create, vote, close. Proposed rules, since nodes can receive events in different orders:
   - The poll ID is the create event's `envelope_id`. Voter and closer identity come from the MLS-authenticated sender, never from a claimed name.
   - Each vote carries a per-voter sequence number. The highest wins, with `envelope_id` as tie-break. Do not order by `client_timestamp` (one-second resolution, set by the sender) or `rowid` (differs per node).
@@ -106,10 +108,13 @@ Goal: a member can share a short video in a Circle, and others can play it in th
   - The alternative, video chunks as ordinary envelopes, needs no new protocol but grows the history permanently and fills Lantern quotas.
   - Choose a maximum file size and a per-Circle storage cap.
   - Verify: design and Brandon's decision recorded in the PR.
+  - Design drafted in `docs/design/media-sharing.md` (PR pending Brandon's approval; see its "Decisions for Brandon").
 - [ ] **V2. Decide how chunks travel in dark mode.** Direct Tor sync currently runs only from invitee to inviter, so a pull-only design cannot deliver an invitee's video to the inviter, and two invitees can only exchange chunks through a shared peer. The design needs push, pull, and store-and-forward, or M13 first.
   - Verify: design covers inviter → invitee, invitee → inviter, and invitee → invitee.
+  - Drafted in `docs/design/media-sharing.md` §6 (pending approval).
 - [ ] **V3. Document the privacy costs.** Large transfers are visible as traffic bursts despite padding and cover traffic. Video files can contain location and device metadata. Eviction cannot revoke a file key already received.
   - Verify: covered in the V1 design, with matching warning text in the UI.
+  - Drafted in `docs/design/media-sharing.md` §13 (pending approval). The UI text does not exist yet.
 
 **Storage and at-rest encryption** — Needs: V1
 
@@ -244,3 +249,4 @@ All fixes below are proposals. "Blocks" marks tasks that feature work depends on
 
 | Date | Task | Branch / PR | Verification | Notes |
 | :--- | :--- | :--- | :--- | :--- |
+| 2026-12-25 | P1; V1–V3 design draft | `feat/media-sharing-design-p1` (no PR yet) | `cargo build`: OK, no new warnings (1 existing, `BridgeShareAttestation::verify` unused). `cargo test`: 25 passed, 0 failed, 0 ignored (20 existing, 5 new). `cargo clippy --all-targets`: no new warnings (same 4 pre-existing as `main`; the payload on `CircleMessageRecord` is boxed to avoid `large_enum_variant`). Not run: `cargo run` / live Tor | V1–V3 stay open until Brandon approves the design. P10 not done: neither `rjsmin` 1.3.0 nor `jsmin` 3.0.1 reproduces `assets/app.min.js` exactly (M4). |
