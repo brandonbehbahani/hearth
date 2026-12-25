@@ -12,9 +12,13 @@ use zeroize::Zeroize;
 pub const VAULT_MAGIC: &[u8; 16] = b"HEARTH_VAULT_V1\0";
 /// String prefix for ChaCha20-Poly1305 encrypted message fields stored in SQLite (`chat.db`).
 pub const DB_FIELD_PREFIX: &str = "HEARTH_DB_V1:";
+/// Binary prefix for ChaCha20-Poly1305 encrypted BLOBs stored in SQLite (`chat.db`).
+pub const DB_BLOB_MAGIC: &[u8; 16] = b"HEARTH_DB_BIN1\0\0";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const HEADER_LEN: usize = 16 + SALT_LEN + NONCE_LEN;
+/// Bytes `seal_db_bytes` adds to a value: magic, nonce, and authentication tag.
+pub const DB_BLOB_OVERHEAD: usize = 16 + NONCE_LEN + 16;
 
 /// OWASP-recommended Argon2id parameters for production key storage (64 MiB, 3 iterations).
 const PROD_M_COST_KIB: u32 = 65_536;
@@ -169,6 +173,68 @@ impl Vault {
             )
             .map_err(|_| "db field decryption failed (wrong passphrase or tampered row)")?;
         String::from_utf8(plaintext).map_err(|_| "decrypted db field is not valid UTF-8".into())
+    }
+
+    pub fn is_sealed_db_blob(value: &[u8]) -> bool {
+        value.starts_with(DB_BLOB_MAGIC)
+    }
+
+    /// Binary counterpart of `seal_db_text`, for SQLite BLOBs such as attachment chunks:
+    /// `DB_BLOB_MAGIC || nonce || ciphertext`, under the cached `db_key`. Unlike `seal_bytes`, it
+    /// does not run Argon2id on each call.
+    ///
+    /// Without a passphrase the bytes are stored **as they are**, as `seal_db_text` does. Anyone
+    /// who can read `chat.db` can then read them.
+    pub fn seal_db_bytes(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+        let Some(ref db_key) = self.db_key else {
+            return Ok(plaintext.to_vec());
+        };
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+
+        let ciphertext = ChaCha20Poly1305::new(Key::from_slice(db_key))
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|_| "db blob encryption failed".to_string())?;
+
+        let mut out = Vec::with_capacity(plaintext.len() + DB_BLOB_OVERHEAD);
+        out.extend_from_slice(DB_BLOB_MAGIC);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    /// Open a BLOB sealed by `seal_db_bytes`. Fails on a wrong or missing passphrase, a modified
+    /// value, or a different `aad`.
+    ///
+    /// A value without the magic prefix is returned unchanged, so rows written before a passphrase
+    /// was set stay readable. Such a value is not authenticated here; the caller must check it.
+    pub fn open_db_bytes(&self, stored: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+        let Some(sealed) = stored.strip_prefix(DB_BLOB_MAGIC) else {
+            return Ok(stored.to_vec());
+        };
+        let db_key = self
+            .db_key
+            .as_ref()
+            .ok_or("encrypted db blob requires HEARTH_PASSPHRASE")?;
+        if sealed.len() < NONCE_LEN {
+            return Err("truncated encrypted db blob".into());
+        }
+        let (nonce_bytes, ciphertext) = sealed.split_at(NONCE_LEN);
+        ChaCha20Poly1305::new(Key::from_slice(db_key))
+            .decrypt(
+                Nonce::from_slice(nonce_bytes),
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|_| "db blob decryption failed (wrong passphrase or tampered row)".into())
     }
 
     fn derive_key(&self, passphrase: &str, salt: &[u8; SALT_LEN]) -> Result<[u8; 32], String> {
@@ -329,5 +395,42 @@ mod tests {
         // Wrong or missing passphrase fails closed
         assert!(test_vault(Some("other")).open_db_text(&sealed, b"env-123").is_err());
         assert!(test_vault(None).open_db_text(&sealed, b"env-123").is_err());
+    }
+
+    #[test]
+    fn db_blob_encryption_round_trips_and_fails_closed() {
+        let vault = test_vault(Some("my-db-passphrase"));
+        for plaintext in [&b""[..], b"\x00\xFFbinary", &[7u8; 100_000]] {
+            let sealed = vault.seal_db_bytes(plaintext, b"file-a/0").unwrap();
+            assert!(Vault::is_sealed_db_blob(&sealed));
+            assert_eq!(sealed.len(), plaintext.len() + DB_BLOB_OVERHEAD);
+            assert_eq!(vault.open_db_bytes(&sealed, b"file-a/0").unwrap(), plaintext);
+            // A fresh nonce each time
+            assert_ne!(vault.seal_db_bytes(plaintext, b"file-a/0").unwrap(), sealed);
+        }
+
+        let sealed = vault.seal_db_bytes(b"secret chunk", b"file-a/0").unwrap();
+        assert!(!sealed.windows(6).any(|w| w == b"secret"));
+
+        // Different associated data, wrong passphrase, and missing passphrase
+        assert!(vault.open_db_bytes(&sealed, b"file-a/1").is_err());
+        assert!(test_vault(Some("other")).open_db_bytes(&sealed, b"file-a/0").is_err());
+        assert!(test_vault(None).open_db_bytes(&sealed, b"file-a/0").is_err());
+
+        // Any changed or missing byte after the magic
+        for i in DB_BLOB_MAGIC.len()..sealed.len() {
+            let mut tampered = sealed.clone();
+            tampered[i] ^= 1;
+            assert!(vault.open_db_bytes(&tampered, b"file-a/0").is_err(), "byte {i}");
+            assert!(vault.open_db_bytes(&sealed[..i], b"file-a/0").is_err(), "length {i}");
+        }
+    }
+
+    #[test]
+    fn db_blobs_are_stored_as_is_without_a_passphrase() {
+        let stored = test_vault(None).seal_db_bytes(b"plain", b"aad").unwrap();
+        assert_eq!(stored, b"plain");
+        // Still readable after a passphrase is set
+        assert_eq!(test_vault(Some("later")).open_db_bytes(&stored, b"aad").unwrap(), b"plain");
     }
 }

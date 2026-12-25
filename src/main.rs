@@ -1,3 +1,4 @@
+mod attachments;
 mod bridges;
 mod circles;
 mod lan;
@@ -53,6 +54,7 @@ fn sync_interval_secs() -> u64 {
 
 async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     circles::init_circle_tables(pool).await?;
+    attachments::delete_unfinished_uploads(pool).await?;
     tor_auth::init_tor_auth_table(pool).await?;
     lantern::init_lantern_relay_tables(pool).await?;
     Ok(())

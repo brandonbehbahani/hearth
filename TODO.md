@@ -39,7 +39,7 @@ Goal: a Circle member can create a poll, vote, see results, and close it, all th
   - Parse in two steps (e.g. `serde_json::Value` first). An unknown payload type must still be stored, because an envelope that fails JSON decoding is never recorded as known and is sent again on every sync.
   - Verify: `cargo test`, with new tests that an old-format message still decodes and an unknown payload type falls back to `content`.
   - Done 2026-12-25 on `feat/media-sharing-design-p1` (see the PR for the commit SHA): `InnerPayload` and `CircleInnerMessage::decode`. `cargo test`: 25 passed, 0 failed, including 5 new tests.
-  - The payload is decoded but **not stored**, and MLS cannot decrypt an envelope twice. P3, V4, and U2 must save what they need when the message arrives.
+  - The payload is decoded but **not stored**, and MLS cannot decrypt an envelope twice. P3 and U2 must save what they need when the message arrives, as V4 now does for attachment manifests.
 - [ ] **P2. Define the poll events and their merge rules.** Three payloads: create, vote, close. Proposed rules, since nodes can receive events in different orders:
   - The poll ID is the create event's `envelope_id`. Voter and closer identity come from the MLS-authenticated sender, never from a claimed name.
   - Each vote carries a per-voter sequence number. The highest wins, with `envelope_id` as tie-break. Do not order by `client_timestamp` (one-second resolution, set by the sender) or `rowid` (differs per node).
@@ -105,12 +105,13 @@ Goal: a member can share a short video in a Circle, and others can play it in th
 
 **Design** — settle this before writing code
 
-- [ ] **V1. Write a short design and get Brandon's approval on it.** Recommended approach: send a small encrypted *manifest* through the normal envelope path (P1), and transfer the encrypted video chunks **separately**, outside `circle_envelopes`.
+- [x] **V1. Write a short design and get Brandon's approval on it.** Recommended approach: send a small encrypted *manifest* through the normal envelope path (P1), and transfer the encrypted video chunks **separately**, outside `circle_envelopes`.
   - The manifest holds a random per-file key, size, MIME type, chunk count, and a BLAKE3 hash per chunk.
   - The alternative, video chunks as ordinary envelopes, needs no new protocol but grows the history permanently and fills Lantern quotas.
   - Choose a maximum file size and a per-Circle storage cap.
   - Verify: design and Brandon's decision recorded in the PR.
-  - Design drafted in `docs/design/media-sharing.md` (PR pending Brandon's approval; see its "Decisions for Brandon").
+  - Done 2026-12-25: `docs/design/media-sharing.md`, approved by Brandon with all recommended defaults.
+  - The manifest and sending parts are built (engine only, no route): `AttachmentManifest`, `store_upload`, and `CircleEngine::send_attachment`. Evidence is under V4.
 - [ ] **V2. Decide how chunks travel in dark mode.** Direct Tor sync currently runs only from invitee to inviter, so a pull-only design cannot deliver an invitee's video to the inviter, and two invitees can only exchange chunks through a shared peer. The design needs push, pull, and store-and-forward, or M13 first.
   - Verify: design covers inviter → invitee, invitee → inviter, and invitee → invitee.
   - Drafted in `docs/design/media-sharing.md` §6 (pending approval).
@@ -120,12 +121,17 @@ Goal: a member can share a short video in a Circle, and others can play it in th
 
 **Storage and at-rest encryption** — Needs: V1
 
-- [ ] **V4. Add attachment tables to `init_circle_tables`.** Proposed: `circle_attachments` (manifest, transfer state) and `circle_attachment_chunks` (BLOBs) *(new)*. Keeping chunks in `chat.db` avoids a new runtime directory that `.gitignore` would need to cover.
+- [x] **V4. Add attachment tables to `init_circle_tables`.** Proposed: `circle_attachments` (manifest, transfer state) and `circle_attachment_chunks` (BLOBs) *(new)*. Keeping chunks in `chat.db` avoids a new runtime directory that `.gitignore` would need to cover.
   - Verify: `cargo test`, with a new store/read/delete test.
-- [ ] **V5. Seal chunks and file keys at rest.** Add a binary counterpart to `seal_db_text` in `src/vault.rs` that uses the cached `db_key`, with attachment ID and chunk index as AAD. Do not call `seal_bytes` per chunk: it runs Argon2id (64 MiB) every time.
+  - Done 2026-12-25 on `feat/media-sharing-design-p1`. Both tables are in `init_circle_tables`; the storage code is in `src/attachments.rs`. `process_envelope` stores a valid manifest in the same transaction as the envelope and message, and `send_attachment` does the same for the sender. An invalid manifest stores the message only.
+  - The 100 MiB file limit and 1 GiB per-Circle cap are enforced in `store_upload`, and the cap also in `reserve_download`. V11 still needs the delete route, UI, and relay cap.
+  - Evidence: `cargo test`: 47 passed, 0 failed, 0 ignored, 17 of them for attachments. They include `storing_reading_and_deleting_attachments`, `init_twice_keeps_attachments_and_startup_deletes_unfinished_uploads`, `attachment_manifest_is_stored_by_sender_and_receiver`, `invalid_attachment_manifest_stores_the_message_but_no_attachment`, and `circle_cap_counts_stored_chunks_and_open_downloads`.
+- [x] **V5. Seal chunks and file keys at rest.** Add a binary counterpart to `seal_db_text` in `src/vault.rs` that uses the cached `db_key`, with attachment ID and chunk index as AAD. Do not call `seal_bytes` per chunk: it runs Argon2id (64 MiB) every time.
   - Verify: new vault tests for round trip, wrong passphrase, and swapped chunks.
+  - Done 2026-12-25 on `feat/media-sharing-design-p1`: `seal_db_bytes` and `open_db_bytes`. Chunks and the manifest, including `file_key`, are sealed. Without a passphrase they are stored as they are, so `file_key` is readable in `chat.db`.
+  - Evidence: `db_blob_encryption_round_trips_and_fails_closed`, `db_blobs_are_stored_as_is_without_a_passphrase`, `sealed_rows_cannot_be_swapped_tampered_with_or_opened_with_another_key`, and `attachments_are_sealed_at_rest_and_survive_reopening_the_database`, which searches the bytes of a real database file.
 
-**Transfer** — Needs: M3, V1, V2, V4, V5
+**Transfer** — Needs: M3, V1, V2, V4, V5 (the approved design needs M3 before release, not before development)
 
 - [ ] **V6. Add chunk transfer endpoints to `p2p_app`** *(new)*. Requests must be signed like `CircleBatchSyncRequest`, come from an active member, and concern an attachment in that Circle.
   - Each request stays under `MAX_P2P_BODY_BYTES`. Transfers resume from missing chunks, and every chunk is checked against the manifest hash before storage.
@@ -266,3 +272,5 @@ All fixes below are proposals. "Blocks" marks tasks that feature work depends on
 | 2026-12-25 | M4 (asset build) | `feat/media-sharing-design-p1`, PR #4 | `scripts/build-assets.sh` run twice: byte-identical. `node --check`: OK for all 3 JS files. Headless Chrome with a stub server, old and new assets: no JS errors, 17/17 shader programs link, Canvas fallback draws, identical computed styles. Not run: against a live node, or in Firefox | esbuild 0.28.2 through `npx`. Sources unchanged; all 8 generated files changed. |
 | 2026-12-25 | M1 (newest 200 messages) | `feat/media-sharing-design-p1`, PR #4 | `cargo build`: OK (1 existing warning). `cargo test`: 28 passed, 0 failed, 0 ignored (27 existing, 1 new); the new test was confirmed to fail with the old query. `cargo clippy --all-targets`: the same 4 existing warnings. Live node: a Circle with 205 messages lists 5–204 in order | "Load older" not built, so messages before the newest 200 cannot be seen in the UI. |
 | 2026-12-25 | P10 (keep feed rows) | `feat/media-sharing-design-p1`, PR #4 | `scripts/build-assets.sh` run; only the `app` assets changed. `cargo run` binary with live Tor, one node, headless Chrome: 20 of 20 checks passed (row identity, selection, playing video, bridge select, Circle switching, empty state, scrolling, late responses). No console errors except a 404 for `/favicon.ico`, which the old assets also cause. Not run: Firefox or Safari, two real nodes, or with WebGL on (software WebGL stalled the page in this environment, so the Canvas fallback ran) | Checks used a throwaway script that is not in the repo. |
+| 2026-12-25 | V4 and V5 (attachment storage and at-rest sealing) | `feat/media-sharing-design-p1`, PR #4 | `cargo build`: OK (1 existing warning). `cargo test`: 47 passed, 0 failed, 0 ignored (28 existing, 19 new, shared with the next row). `cargo clippy --all-targets`: the same 4 existing warnings. Not run: `cargo run` / live Tor | New module `src/attachments.rs`. Uploads left unfinished are deleted at startup. |
+| 2026-12-25 | Attachment manifest and sending (design §3; engine only) | `feat/media-sharing-design-p1`, PR #4 | Same run as above. Two in-process engines exchange a manifest and its chunks, and the file hash matches. Not run: two real nodes, or a 100 MiB file (limits are tested with small values and a size check) | No HTTP route, transfer, or UI yet. Until V8, nothing outside tests sends an attachment. |

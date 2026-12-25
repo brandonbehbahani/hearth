@@ -1,7 +1,7 @@
 # FEATURE_MAP — hearth
 
 > Written from the source at commit `1a69ed1`. Where `README.md` and the code disagree, this file follows the code and says so.
-> Updated 2026-12-25 for the typed message payload, the approved media design, and the asset build script.
+> Updated 2026-12-25 for the typed message payload, the approved media design, the asset build script, and attachment storage.
 > No build or test was run while writing the original; commands come from `Cargo.toml` and `README.md`.
 
 ## 1. Overview & Architecture
@@ -30,7 +30,8 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 | MemberVouch invites (single-use, signed, expiring) | `POST /circles/:id/invite`; "Issue Vouch Invite" | `src/circles.rs`: `CircleInvite`, `create_invite`, `derive_invite_id`; `src/main.rs`: `create_circle_invite_handler` | Table `circle_invites` (hashed secret); 24 h default TTL; `hearth://circle-invite/v1/` URI | `multi_circle_isolation_and_invite_tampering_rejected` |
 | Join a Circle | `POST /circles/join` → remote `POST /api/v1/circle/join` | `src/circles.rs`: `build_join_request`, `accept_join_request`, `complete_join`; `src/main.rs`: `join_circle_handler`, `p2p_circle_join` | MLS KeyPackage / Welcome; Tor | `member_vouch_join_epoch_forward_secrecy_and_eviction`, `rejoining_a_circle_keeps_history_and_verified_members`, `rejoining_clears_verified_when_a_members_key_changed` (engine only, no Tor) |
 | Encrypted messaging | `GET`, `POST /circles/:id/messages`; chat form | `src/circles.rs`: `send_message`, `process_envelope`, `list_messages`, `pad_to_bucket`, `compute_envelope_id` | Tables `circle_envelopes`, `circle_messages` | `padding_buckets_roundtrip_and_hide_exact_length`, `multi_circle_isolation_and_invite_tampering_rejected`, `list_messages_returns_the_newest_messages_in_ascending_order` |
-| Typed message payload (format only; no feature uses it yet) | None; optional `payload` inside the encrypted message | `src/circles.rs`: `InnerPayload`, `CircleInnerMessage::decode`, `send_message_with_payload` | Not stored and not sent to the UI | `typed_payload_round_trips_between_two_engines`, `unknown_payload_type_falls_back_to_content_and_is_stored`, `malformed_payload_falls_back_to_content_and_is_stored`, `old_format_message_without_payload_is_stored`, `plain_text_inner_message_encoding_is_unchanged_by_payload_field` |
+| Typed message payload (used by attachments) | None; optional `payload` inside the encrypted message | `src/circles.rs`: `InnerPayload`, `CircleInnerMessage::decode`, `send_message_with_payload` | Not sent to the UI. Not stored, except attachment manifests | `typed_payload_round_trips_between_two_engines`, `unknown_payload_type_falls_back_to_content_and_is_stored`, `malformed_payload_falls_back_to_content_and_is_stored`, `old_format_message_without_payload_is_stored`, `plain_text_inner_message_encoding_is_unchanged_by_payload_field` |
+| Attachments: storage, manifest, and sending (engine only; no route, transfer, or UI yet) | None. Receiving is live: `process_envelope` stores manifests | `src/attachments.rs`: `AttachmentManifest`, `store_upload`, `link_upload`, `store_received_manifest`, `reserve_download`, `store_received_chunk`, `read_plain_chunk`, `verify_file`, `circle_usage`, `delete_attachment_data`; `src/circles.rs`: `send_attachment` | Tables `circle_attachments`, `circle_attachment_chunks`; 100 MiB per file, 1 GiB per Circle | Tests in `src/attachments.rs`; `attachment_manifest_is_stored_by_sender_and_receiver`, `invalid_attachment_manifest_stores_the_message_but_no_attachment`, `attachment_claiming_another_author_is_rejected`, `attachment_that_cannot_be_sent_leaves_no_rows`, `attachments_are_sealed_at_rest_and_survive_reopening_the_database` |
 | Batched sync and cover padding | Background worker → `POST /api/v1/circle/sync` | `src/main.rs`: worker in `main`, `tor_post_json`, `p2p_circle_sync`; `src/circles.rs`: `sign_batch_sync_request`, `handle_batch_sync` | `HEARTH_SYNC_INTERVAL_SECS`, `HEARTH_COVER_TRAFFIC` | `batched_cover_sync_signs_and_verifies_idle_cover_padding` |
 | Direct envelope ingest | `POST /api/v1/circle/envelope` (P2P) | `src/main.rs`: `p2p_circle_envelope` | Served, but nothing in this repo calls it | Manual |
 | Member eviction | `POST /circles/:id/remove`; "Evict" button | `src/circles.rs`: `remove_member`; `src/tor_auth.rs`: `revoke_peer_clients` | New MLS epoch; `circle_members.status` | `member_vouch_join_epoch_forward_secrecy_and_eviction`, `authorize_bind_and_revoke_persists_in_sqlite` |
@@ -43,7 +44,7 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 | Tor Restricted Discovery ("dark" mode) | On by default; `HEARTH_RESTRICTED_DISCOVERY` | `src/tor_auth.rs`: `build_onion_service_config`, `authorize_client`, `reload_onion_service_auth`, `install_client_discovery_secret` | Table `tor_authorized_clients`; Arti keystore | `generates_valid_descriptor_x25519_and_builds_restricted_config`, `authorize_bind_and_revoke_persists_in_sqlite` |
 | Tor bridges / pluggable transports | `HEARTH_TOR_BRIDGES`, `HEARTH_TOR_PT_OBFS4`, `HEARTH_TOR_PT_SNOWFLAKE` | `src/tor_auth.rs`: `build_tor_client_config_from_env`, `build_tor_client_config` | External `obfs4` / `snowflake` client binaries | `tor_client_config_parses_obfs4_bridge_lines` |
 | LAN off-grid sync (opt-in) | `HEARTH_LAN_SYNC=1`; UDP multicast `239.255.77.77:5354` | `src/lan.rs`: `LanBeacon`, `LanPeerCache`, `spawn_lan_listener`, `broadcast_lan_beacon`, `lan_post_json` | In-memory peer cache, 90 s TTL | `lan_beacon_records_only_other_peers_matching_blinded_tags` (cache only) |
-| At-rest vault | `HEARTH_PASSPHRASE` | `src/vault.rs`: `Vault`, `seal_bytes`, `open_bytes`, `seal_db_text`, `open_db_text`; `src/main.rs`: `get_or_create_identity` | `identity.key`, `mls_store.json`, `vault.salt`, `circle_messages.content` | `seal_open_roundtrip_and_wrong_passphrase_rejected`, `db_text_encryption_binds_envelope_aad_and_fails_closed`, `circle_messages_are_encrypted_at_rest_in_sqlite_when_vault_enabled` |
+| At-rest vault | `HEARTH_PASSPHRASE` | `src/vault.rs`: `Vault`, `seal_bytes`, `open_bytes`, `seal_db_text`, `open_db_text`, `seal_db_bytes`, `open_db_bytes`; `src/main.rs`: `get_or_create_identity` | `identity.key`, `mls_store.json`, `vault.salt`, `circle_messages.content`, `circle_attachments.meta_sealed`, `circle_attachment_chunks.data` | `seal_open_roundtrip_and_wrong_passphrase_rejected`, `db_text_encryption_binds_envelope_aad_and_fails_closed`, `db_blob_encryption_round_trips_and_fails_closed`, `db_blobs_are_stored_as_is_without_a_passphrase`, `circle_messages_are_encrypted_at_rest_in_sqlite_when_vault_enabled` |
 | Web UI | `GET /`, `/assets/*` | `templates/index.html`, `src/main.rs`: `IndexTemplate`; `assets/app.js`: `refreshCircles`, `selectCircle`, `renderMessages`, `updateMessageRow`, `syncBridgeSelect` | Polls messages every 2.5 s, Circles every 5 s; updates feed rows in place; `localStorage` keys `hearth_display_name`, `hearth_theme_mode`, `hearth_glitch_mode` | Manual |
 | Animated flyover background | `#hearth-flyover` canvas; `MODE` and `GLITCH` buttons | `assets/flyover_gl.js` (WebGL2), `assets/flyover.js` (Canvas 2D fallback) | `assets/sprites/`; `hearth-theme-change` event; `prefers-reduced-motion` | Manual |
 
@@ -56,6 +57,7 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 ├── src/
 │   ├── main.rs                 # Startup, routers, HTTP handlers, sync worker, Lantern daemon, shared hex/onion helpers
 │   ├── circles.rs              # Core: schema, MLS engine, invites, join, envelopes, messages, sync
+│   ├── attachments.rs          # Attachment manifest, chunk encryption, storage, and limits
 │   ├── lantern.rs              # Relay storage and auth, plus client-side Lantern records
 │   ├── bridges.rs              # Signed introductions and share attestations
 │   ├── lan.rs                  # Multicast discovery and LAN HTTP client
@@ -64,7 +66,7 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 │   ├── qr.rs                   # QR SVGs and Safety Numbers
 │   └── db.rs                   # NOT COMPILED: no `mod db` in main.rs
 ├── docs/design/
-│   └── media-sharing.md        # Approved design for file and media sharing; nothing in it is implemented
+│   └── media-sharing.md        # Approved design for file and media sharing; §3–§5 are implemented
 ├── scripts/
 │   └── build-assets.sh         # Regenerates assets/*.min.* and *.gz (pinned esbuild + gzip)
 ├── migrations/
@@ -85,7 +87,7 @@ Created at runtime in the working directory, not in git: `chat.db`, `lantern.db`
 `README.md` documents these three commands. The repo has no CI workflows, `package.json`, Makefile, or lint/format config.
 
 ```bash
-# Unit + in-memory SQLite tests (28 test functions across 8 modules). No live Tor or browser coverage.
+# Unit + in-memory SQLite tests (47 test functions across 9 modules). No live Tor or browser coverage.
 cargo test
 
 # Build and run a full node. Needs network for Tor bootstrap; then open http://127.0.0.1:3000
@@ -120,10 +122,14 @@ cargo run -- --mode lantern
 - `canonical_bytes()` layouts, `*_DOMAIN` strings, and `compute_envelope_id` are wire formats. Changing them breaks signatures and IDs between versions.
 - `process_envelope` must keep checking the envelope hash and that the inner `author_peer_id` matches the MLS sender.
 - Decode inner messages with `CircleInnerMessage::decode`, never directly with `serde_json`: the derived `Deserialize` ignores `payload`, and `decode` ensures a bad payload cannot drop a message. MLS decrypts each envelope only once, so a feature must store its payload on receipt.
+- An attachment's `file_key` is in `CircleMessageRecord.payload`, `PendingUpload`, and `StoredAttachment`. Never log a payload or send one to the UI.
+- The attachment chunk format (nonce, `hearth-attachment-chunk-v1` associated data, chunk sizes, zero padding) and the `attachment/v1` manifest are wire formats. The nonce is the chunk index, so never encrypt two files or two versions of a chunk with one key.
+- Look attachments up by `(circle_id, manifest_envelope_id)`. `attachment_id` is chosen by the sender and may repeat. Serve files by their content, never by the sender's `mime`.
+- Do not hold the `circle_engine` lock during `store_upload`; only `send_attachment` needs the engine.
 - Never use `INSERT OR REPLACE` on `circles`: it deletes the row first, and `ON DELETE CASCADE` wipes the Circle's history. Use `ON CONFLICT ... DO UPDATE`.
 - Call `HearthMlsProvider::persist` after any MLS state change; group state lives in memory until then.
 - **Keep `vault.salt` with `chat.db`.** If it is missing, a new salt is generated and existing sealed messages can no longer be decrypted. Key files embed their own salt.
-- Only message content and key files are sealed. Circle names, member names, onion addresses, and Lantern records stay plaintext in `chat.db`. Without `HEARTH_PASSPHRASE`, everything is plaintext.
+- Only message content, attachment manifests and chunks, and key files are sealed. Attachment sizes, authors, and transfer states, Circle names, member names, onion addresses, and Lantern records stay plaintext in `chat.db`. Without `HEARTH_PASSPHRASE`, everything is plaintext; attachment chunks stay encrypted, but their key is stored next to them.
 - `Vault::write_secret_file` stages to `identity.tmp` / `mls_store.tmp`, which `.gitignore` does not cover. Do not commit one left by a crash.
 - `encryption.key` appears in `README.md` and `.gitignore`, but no current code creates it.
 

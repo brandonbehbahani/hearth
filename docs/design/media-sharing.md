@@ -1,6 +1,6 @@
 # Design: larger file and media sharing with in-interface playback
 
-- **Status:** Approved by Brandon on 2026-12-25 with all recommended defaults: 100 MiB maximum file; 1 GiB cap per Circle; 512 KiB chunks (64 KiB for tiny files); inline MP4, WebM, MP3, M4A, Ogg, WAV, PNG, JPEG, WebP, and GIF; no Lantern relay; pull, push, and store-and-forward through members; member relay on by default (256 MiB, 24 h) with an off switch; click to download; binary frames; photo metadata stripped by re-encoding, with "send original"; no passphrase requirement, but a warning. No transfer, storage, upload, or playback code exists yet.
+- **Status:** Approved by Brandon on 2026-12-25 with all recommended defaults: 100 MiB maximum file; 1 GiB cap per Circle; 512 KiB chunks (64 KiB for tiny files); inline MP4, WebM, MP3, M4A, Ogg, WAV, PNG, JPEG, WebP, and GIF; no Lantern relay; pull, push, and store-and-forward through members; member relay on by default (256 MiB, 24 h) with an off switch; click to download; binary frames; photo metadata stripped by re-encoding, with "send original"; no passphrase requirement, but a warning. Storage, sealing, the manifest, and engine-level sending (§3–§5) are implemented in `src/attachments.rs`; the transfer, upload, and playback parts are not.
 - **Covers:** `TODO.md` section 2 (V1–V13, with V9 and V13 as worded in PR #3).
 - **Date:** 2026-12-25
 - **Decisions needed:** listed in [§16](#16-decisions-for-brandon), each with a recommended default.
@@ -141,6 +141,8 @@ This needs no new protocol, but every chunk would then:
 - pay an MLS signature and base64-in-JSON overhead (measured: 702,935 bytes for at most 512 KiB).
 
 ## 4. Storage (V4)
+
+**As built,** the schema in `init_circle_tables` differs from the proposal below in four ways: `local_id` is `AUTOINCREMENT`, so a deleted upload cannot write into a newer row; the unique key is `(circle_id, manifest_envelope_id)`; `purpose` has a fourth value, `none`, for a manifest nobody has asked to download; and `author_peer_id` and `meta_sealed` are empty while a file is uploading.
 
 **Proposed** tables, added to the `CREATE TABLE IF NOT EXISTS` batch in `init_circle_tables` (`src/circles.rs:111`):
 
