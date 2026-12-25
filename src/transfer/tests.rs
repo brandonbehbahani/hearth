@@ -26,7 +26,7 @@ struct Net {
     /// Chunk requests that still work before every connection fails.
     chunks_left: Option<usize>,
     /// Every request that reached a node: from, to, path, status.
-    log: Vec<(String, String, &'static str, u16)>,
+    log: Vec<(String, String, String, u16)>,
 }
 
 type SharedNet = Arc<StdMutex<Net>>;
@@ -41,7 +41,7 @@ impl PeerTransport for TestTransport {
     fn post<'a>(
         &'a self,
         peer: &'a PeerAddr,
-        request: PeerRequest,
+        request: PeerRequest<'a>,
     ) -> BoxFuture<'a, Result<PeerResponse, String>> {
         Box::pin(async move {
             // Fails if the caller still holds the engine lock while using the network
@@ -65,7 +65,7 @@ impl PeerTransport for TestTransport {
             self.net.lock().unwrap().log.push((
                 self.from.clone(),
                 peer.peer_id.clone(),
-                request.path,
+                request.path.to_string(),
                 status.as_u16(),
             ));
             assert!(body.len() <= request.max_response_bytes, "{} response too long", request.path);
@@ -1120,7 +1120,7 @@ impl PeerTransport for TcpTransport {
     fn post<'a>(
         &'a self,
         peer: &'a PeerAddr,
-        request: PeerRequest,
+        request: PeerRequest<'a>,
     ) -> BoxFuture<'a, Result<PeerResponse, String>> {
         Box::pin(async move {
             let addr = self.0.get(&peer.peer_id).ok_or("unreachable")?;

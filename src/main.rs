@@ -742,52 +742,21 @@ struct VerifyIntroInput {
     intro_uri: String,
 }
 
+/// POST JSON to an onion service. Fails on any status but 200, and after
+/// [`peer_http::JSON_REQUEST_TIMEOUT`]. Do not hold the `circle_engine` lock across this.
 async fn tor_post_json<Req: Serialize, Resp: serde::de::DeserializeOwned>(
     tor_client: &TorClient<PreferredRuntime>,
     peer_onion: &str,
     path: &str,
     payload: &Req,
 ) -> Result<Resp, String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
-    let mut stream = tor_client
-        .connect((peer_onion.to_string(), 80))
-        .await
-        .map_err(|e| format!("Tor connect failed: {e}"))?;
-
-    let request = format!(
-        "POST {path} HTTP/1.1\r\n\
-        Host: {peer_onion}\r\n\
-        Content-Type: application/json\r\n\
-        Content-Length: {}\r\n\
-        Connection: close\r\n\
-        \r\n\
-        {body}",
-        body.len()
-    );
-
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| format!("Tor write failed: {e}"))?;
-
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .await
-        .map_err(|e| format!("Tor read failed: {e}"))?;
-
-    if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
-        let status_line = response.lines().next().unwrap_or("empty response");
-        return Err(format!("peer rejected request: {status_line}"));
-    }
-
-    let json_start = response
-        .find("\r\n\r\n")
-        .ok_or("malformed HTTP response from peer")?;
-    serde_json::from_str::<Resp>(&response[json_start + 4..])
-        .map_err(|e| format!("invalid JSON from peer: {e}"))
+    let connect = async {
+        tor_client
+            .connect((peer_onion, 80))
+            .await
+            .map_err(|e| format!("Tor connect failed: {e}"))
+    };
+    peer_http::post_json(connect, peer_onion, path, payload, peer_http::JSON_REQUEST_TIMEOUT).await
 }
 
 async fn list_circles_handler(

@@ -5,11 +5,14 @@
 
 #[cfg(test)]
 use std::net::SocketAddr;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arti_client::TorClient;
+use axum::http::StatusCode;
 use futures::future::BoxFuture;
+use serde::{de::DeserializeOwned, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -19,7 +22,19 @@ use crate::lan::{derive_lan_sender_tag, LanPeerCache};
 
 /// Most bytes read before the end of the response headers.
 const MAX_RESPONSE_HEAD_BYTES: usize = 16 * 1024;
-const LAN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const LAN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most bytes accepted in a JSON response (join, text sync, Lantern push and pull).
+///
+/// This only stops a peer from filling memory; it is not meant to limit history. A sync response
+/// holds every envelope the caller lacks, so a new member gets the whole Circle at once, and a
+/// response over the cap would fail again on every round. A Lantern pull can reach about 22 MiB:
+/// 16 MiB of ciphertext (`lantern::MAX_BYTES_PER_TAG`) in base64, plus metadata.
+pub const MAX_JSON_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// For a whole JSON request, including connecting. A first connection to an onion service can take
+/// tens of seconds, and requests may carry up to 4 MiB.
+pub const JSON_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// A Circle member as named in their MLS credential.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -28,8 +43,8 @@ pub struct PeerAddr {
     pub onion_address: String,
 }
 
-pub struct PeerRequest {
-    pub path: &'static str,
+pub struct PeerRequest<'a> {
+    pub path: &'a str,
     pub content_type: &'static str,
     pub body: Vec<u8>,
     pub max_response_bytes: usize,
@@ -50,7 +65,7 @@ pub trait PeerTransport: Send + Sync + 'static {
     fn post<'a>(
         &'a self,
         peer: &'a PeerAddr,
-        request: PeerRequest,
+        request: PeerRequest<'a>,
     ) -> BoxFuture<'a, Result<PeerResponse, String>>;
 }
 
@@ -70,7 +85,7 @@ impl NetTransport {
         Self { tor_client: tor_client.isolated_client(), lan_cache }
     }
 
-    async fn post_lan(&self, peer: &PeerAddr, request: &PeerRequest) -> Option<PeerResponse> {
+    async fn post_lan(&self, peer: &PeerAddr, request: &PeerRequest<'_>) -> Option<PeerResponse> {
         let sender_tag = derive_lan_sender_tag(&peer.peer_id);
         let addr = self.lan_cache.as_ref()?.lock().await.addr_for_sender(&sender_tag)?;
         let stream = tokio::time::timeout(LAN_CONNECT_TIMEOUT, TcpStream::connect(addr))
@@ -84,7 +99,7 @@ impl NetTransport {
             .filter(|response| response.status == 200)
     }
 
-    async fn post_any(&self, peer: &PeerAddr, request: &PeerRequest) -> Result<PeerResponse, String> {
+    async fn post_any(&self, peer: &PeerAddr, request: &PeerRequest<'_>) -> Result<PeerResponse, String> {
         if let Some(response) = self.post_lan(peer, request).await {
             return Ok(response);
         }
@@ -101,7 +116,7 @@ impl PeerTransport for NetTransport {
     fn post<'a>(
         &'a self,
         peer: &'a PeerAddr,
-        request: PeerRequest,
+        request: PeerRequest<'a>,
     ) -> BoxFuture<'a, Result<PeerResponse, String>> {
         Box::pin(async move {
             tokio::time::timeout(request.timeout, self.post_any(peer, &request))
@@ -112,12 +127,12 @@ impl PeerTransport for NetTransport {
 }
 
 /// Send one HTTP request over an open stream and read the response. The response must declare its
-/// length; one above `max_response_bytes` is refused before any memory is set aside for it.
+/// length; one above `max_response_bytes` is refused without reading the body.
 /// The caller applies `request.timeout`.
 pub async fn post_capped<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     host: &str,
-    request: &PeerRequest,
+    request: &PeerRequest<'_>,
 ) -> Result<PeerResponse, String> {
     let head = format!(
         "POST {} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -140,6 +155,41 @@ pub async fn post_capped<S: AsyncRead + AsyncWrite + Unpin>(
             Some(send_error) => format!("write failed: {send_error}"),
             None => e,
         })
+}
+
+/// Send `payload` as JSON over the stream that `connect` opens, and parse the JSON response.
+/// Any status but 200 is an error that names the status. `timeout` includes connecting.
+pub async fn post_json<S, Req, Resp>(
+    connect: impl Future<Output = Result<S, String>>,
+    host: &str,
+    path: &str,
+    payload: &Req,
+    timeout: Duration,
+) -> Result<Resp, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    Req: Serialize,
+    Resp: DeserializeOwned,
+{
+    let request = PeerRequest {
+        path,
+        content_type: "application/json",
+        body: serde_json::to_vec(payload).map_err(|e| e.to_string())?,
+        max_response_bytes: MAX_JSON_RESPONSE_BYTES,
+        timeout,
+    };
+    let response = tokio::time::timeout(timeout, async {
+        post_capped(connect.await?, host, &request).await
+    })
+    .await
+    .map_err(|_| format!("peer request timed out after {} s", timeout.as_secs()))??;
+
+    if response.status != 200 {
+        let status = StatusCode::from_u16(response.status)
+            .map_or_else(|_| response.status.to_string(), |status| status.to_string());
+        return Err(format!("peer rejected request: HTTP {status}"));
+    }
+    serde_json::from_slice(&response.body).map_err(|e| format!("invalid JSON from peer: {e}"))
 }
 
 async fn read_response(
@@ -181,9 +231,13 @@ async fn read_response(
     if body.len() > len {
         return Err("response is longer than its Content-Length".into());
     }
-    let have = body.len();
-    body.resize(len, 0);
-    stream.read_exact(&mut body[have..]).await.map_err(read_error)?;
+    // Memory grows with what arrives, so a peer cannot reserve it just by declaring a length.
+    // Reading stops at the declared length: how the peer then closes the stream does not matter.
+    let missing = (len - body.len()) as u64;
+    stream.take(missing).read_to_end(&mut body).await.map_err(read_error)?;
+    if body.len() < len {
+        return Err(format!("read failed: closed after {} of {len} bytes", body.len()));
+    }
     Ok(PeerResponse { status, body })
 }
 
@@ -219,7 +273,7 @@ fn parse_head(head: &[u8]) -> Result<(u16, Option<u64>), String> {
 
 /// Direct request to a known address, for tests with real sockets.
 #[cfg(test)]
-pub async fn post_tcp(addr: SocketAddr, request: &PeerRequest) -> Result<PeerResponse, String> {
+pub async fn post_tcp(addr: SocketAddr, request: &PeerRequest<'_>) -> Result<PeerResponse, String> {
     let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
     post_capped(stream, &addr.to_string(), request).await
 }
@@ -228,7 +282,7 @@ pub async fn post_tcp(addr: SocketAddr, request: &PeerRequest) -> Result<PeerRes
 mod tests {
     use super::*;
 
-    fn request(max_response_bytes: usize) -> PeerRequest {
+    fn request(max_response_bytes: usize) -> PeerRequest<'static> {
         PeerRequest {
             path: "/x",
             content_type: "application/json",
@@ -302,5 +356,110 @@ mod tests {
         let result = post_capped(client, "h", &request(5)).await;
         assert!(result.unwrap_err().contains("headers are too long"));
         endless.await.unwrap();
+    }
+
+    /// Accept one connection, read the whole request, and send `response`. Then reset the
+    /// connection, or keep it open for as long as the client does.
+    async fn tcp_server(response: Vec<u8>, reset: bool) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            while !seen.ends_with(b"\r\n\r\n{\"n\":1}") {
+                assert_ne!(stream.read_buf(&mut seen).await.unwrap(), 0);
+            }
+            stream.write_all(&response).await.unwrap();
+            if reset {
+                // Deprecated because closing may block, which a zero duration does not
+                #[allow(deprecated)]
+                stream.set_linger(Some(Duration::ZERO)).unwrap();
+            } else {
+                let _ = stream.read_buf(&mut seen).await;
+            }
+        });
+        addr
+    }
+
+    async fn post_json_to(addr: SocketAddr, timeout: Duration) -> Result<serde_json::Value, String> {
+        let connect = async { TcpStream::connect(addr).await.map_err(|e| e.to_string()) };
+        post_json(connect, "h", "/x", &serde_json::json!({ "n": 1 }), timeout).await
+    }
+
+    fn ok_response(body: &str) -> Vec<u8> {
+        format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    }
+
+    #[tokio::test]
+    async fn json_response_is_read_whether_the_peer_resets_or_never_closes() {
+        // The long body arrives in parts. A reset drops what is still unsent, so that one is short.
+        for (reset, len) in [(true, 100), (false, 300_000)] {
+            let text = "x".repeat(len);
+            let body = serde_json::json!({ "text": text }).to_string();
+            let addr = tcp_server(ok_response(&body), reset).await;
+            let value = post_json_to(addr, Duration::from_secs(10)).await.unwrap();
+            assert_eq!(value["text"], text.as_str(), "reset: {reset}");
+        }
+
+        // Reading to the end of the stream, as the callers once did, fails on such a reset
+        let addr = tcp_server(ok_response("{}"), true).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(b"\r\n\r\n{\"n\":1}").await.unwrap();
+        assert!(stream.read_to_end(&mut Vec::new()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn json_errors_name_the_status_or_the_fault() {
+        let over = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", MAX_JSON_RESPONSE_BYTES + 1);
+        for (response, expected) in [
+            ("HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n", "peer rejected request: HTTP 403 Forbidden"),
+            ("HTTP/1.1 413 Payload Too Large\r\n\r\n", "HTTP 413"),
+            ("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nnope", "invalid JSON"),
+            ("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{}", "closed after 2 of 9 bytes"),
+            ("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n", "no fixed length"),
+            (&over, "byte limit"),
+        ] {
+            let (client, mut server) = tokio::io::duplex(64 * 1024);
+            server.write_all(response.as_bytes()).await.unwrap();
+            server.shutdown().await.unwrap();
+            let err = post_json::<_, _, serde_json::Value>(
+                async { Ok(client) }, "h", "/x", &1, Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains(expected), "{expected}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn json_request_times_out_while_connecting_or_waiting() {
+        let short = Duration::from_millis(50);
+        // Answers with half a body, then keeps the connection open
+        let addr = tcp_server(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{".to_vec(), false).await;
+        assert!(post_json_to(addr, short).await.unwrap_err().contains("timed out"));
+
+        let never = std::future::pending::<Result<TcpStream, String>>();
+        let err = post_json::<_, _, serde_json::Value>(never, "h", "/x", &1, short).await;
+        assert!(err.unwrap_err().contains("timed out"));
+    }
+
+    /// Like a Tor stream, `BufStream` keeps written bytes until it is flushed.
+    #[tokio::test]
+    async fn request_is_flushed() {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while !seen.ends_with(b"{}") {
+                assert_ne!(server.read_buf(&mut seen).await.unwrap(), 0);
+            }
+            server.write_all(&ok_response("ok")).await.unwrap();
+        });
+        let request = request(5);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            post_capped(tokio::io::BufStream::new(client), "h", &request),
+        );
+        assert_eq!(result.await.expect("request was not flushed").unwrap().body, b"ok");
+        server.await.unwrap();
     }
 }
