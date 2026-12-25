@@ -15,7 +15,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, SqliteExecutor, SqlitePool};
+use sqlx::{Connection, FromRow, SqliteExecutor, SqlitePool};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use zeroize::Zeroizing;
 
@@ -381,8 +381,9 @@ pub enum TransferState {
 }
 
 /// Why this node keeps the chunks.
-#[derive(sqlx::Type, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(sqlx::Type, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[sqlx(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 pub enum Purpose {
     /// Nobody asked for them.
     None,
@@ -400,8 +401,6 @@ pub struct StoredAttachment {
     pub local_id: i64,
     pub circle_id: String,
     pub manifest_envelope_id: String,
-    // The attachment list in the UI (V10) will show it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub author_peer_id: String,
     pub state: TransferState,
     pub purpose: Purpose,
@@ -439,57 +438,153 @@ pub async fn store_received_manifest(
     Ok(())
 }
 
+#[derive(FromRow)]
+struct AttachmentRow {
+    local_id: i64,
+    circle_id: String,
+    manifest_envelope_id: String,
+    attachment_id: String,
+    author_peer_id: String,
+    meta_sealed: Vec<u8>,
+    state: TransferState,
+    purpose: Purpose,
+}
+
+const ATTACHMENT_COLUMNS: &str = "a.local_id, a.circle_id, a.manifest_envelope_id, a.attachment_id,
+     a.author_peer_id, a.meta_sealed, a.state, a.purpose";
+
+impl AttachmentRow {
+    fn unseal(self, vault: Option<&Vault>) -> Result<StoredAttachment, String> {
+        let json = open(vault, &self.attachment_id, MANIFEST_AT_REST_INDEX, self.meta_sealed)?;
+        let manifest: AttachmentManifest =
+            serde_json::from_slice(&json).map_err(|_| "corrupt stored attachment manifest")?;
+        manifest.validate()?;
+        if manifest.attachment_id != self.attachment_id {
+            return Err("stored attachment manifest does not match its row".into());
+        }
+        Ok(StoredAttachment {
+            local_id: self.local_id,
+            circle_id: self.circle_id,
+            manifest_envelope_id: self.manifest_envelope_id,
+            author_peer_id: self.author_peer_id,
+            state: self.state,
+            purpose: self.purpose,
+            manifest,
+        })
+    }
+}
+
 pub async fn get_attachment(
     pool: &SqlitePool,
     vault: Option<&Vault>,
     circle_id: &str,
     manifest_envelope_id: &str,
 ) -> Result<Option<StoredAttachment>, String> {
-    #[derive(FromRow)]
-    struct Row {
-        local_id: i64,
-        attachment_id: String,
-        author_peer_id: String,
-        meta_sealed: Vec<u8>,
-        state: TransferState,
-        purpose: Purpose,
-    }
-    let row: Option<Row> = sqlx::query_as(
-        "SELECT local_id, attachment_id, author_peer_id, meta_sealed, state, purpose FROM circle_attachments WHERE circle_id = ? AND manifest_envelope_id = ?",
-    )
+    let row: Option<AttachmentRow> = sqlx::query_as(&format!(
+        "SELECT {ATTACHMENT_COLUMNS} FROM circle_attachments a
+         WHERE a.circle_id = ? AND a.manifest_envelope_id = ?"
+    ))
     .bind(circle_id)
     .bind(manifest_envelope_id)
     .fetch_optional(pool)
     .await
     .map_err(|e| format!("db read attachment failed: {e}"))?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
+    row.map(|row| row.unseal(vault)).transpose()
+}
 
-    let json = open(vault, &row.attachment_id, MANIFEST_AT_REST_INDEX, row.meta_sealed)?;
-    let manifest: AttachmentManifest =
-        serde_json::from_slice(&json).map_err(|_| "corrupt stored attachment manifest")?;
-    manifest.validate()?;
-    if manifest.attachment_id != row.attachment_id {
-        return Err("stored attachment manifest does not match its row".into());
+/// An attachment and how much of it is on this node.
+#[derive(Clone, Debug)]
+pub struct AttachmentProgress {
+    pub attachment: StoredAttachment,
+    pub chunks_present: u32,
+    /// Bytes of the original file, without padding or encryption overhead.
+    pub bytes_present: u64,
+}
+
+/// Every announced attachment of a Circle, oldest first. Leaves out uploads that are not sent yet,
+/// and any row that cannot be read, so that one damaged row does not hide the others.
+pub async fn list_attachments(
+    pool: &SqlitePool,
+    vault: Option<&Vault>,
+    circle_id: &str,
+) -> Result<Vec<AttachmentProgress>, String> {
+    #[derive(FromRow)]
+    struct Row {
+        #[sqlx(flatten)]
+        attachment: AttachmentRow,
+        chunks_present: u32,
+        has_last: bool,
     }
-    Ok(Some(StoredAttachment {
-        local_id: row.local_id,
-        circle_id: circle_id.to_string(),
-        manifest_envelope_id: manifest_envelope_id.to_string(),
-        author_peer_id: row.author_peer_id,
-        state: row.state,
-        purpose: row.purpose,
-        manifest,
-    }))
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "SELECT {ATTACHMENT_COLUMNS},
+             (SELECT COUNT(*) FROM circle_attachment_chunks c WHERE c.local_id = a.local_id) AS chunks_present,
+             EXISTS (SELECT 1 FROM circle_attachment_chunks c
+                 WHERE c.local_id = a.local_id AND c.chunk_index = a.chunk_count - 1) AS has_last
+         FROM circle_attachments a
+         WHERE a.circle_id = ? AND a.manifest_envelope_id IS NOT NULL ORDER BY a.local_id"
+    ))
+    .bind(circle_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("db list attachments failed: {e}"))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = row.attachment.manifest_envelope_id.clone();
+        let attachment = match row.attachment.unseal(vault) {
+            Ok(attachment) => attachment,
+            Err(e) => {
+                tracing::warn!("cannot read attachment {id}: {e}");
+                continue;
+            }
+        };
+        let AttachmentManifest { size, chunk_size, chunk_count, .. } = attachment.manifest;
+        let padding = u64::from(chunk_size) * u64::from(chunk_count) - size;
+        let stored = u64::from(chunk_size) * u64::from(row.chunks_present);
+        out.push(AttachmentProgress {
+            attachment,
+            chunks_present: row.chunks_present,
+            bytes_present: if row.has_last { stored - padding } else { stored },
+        });
+    }
+    Ok(out)
+}
+
+/// Chunks stored so far for each upload that has not been sent yet.
+pub async fn unsent_upload_chunks(pool: &SqlitePool, circle_id: &str) -> Result<Vec<u32>, String> {
+    sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM circle_attachment_chunks c WHERE c.local_id = a.local_id)
+         FROM circle_attachments a WHERE a.circle_id = ? AND a.state = 'uploading' ORDER BY a.local_id",
+    )
+    .bind(circle_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("db list uploads failed: {e}"))
+}
+
+/// Stop asking for a download's missing chunks. Those already here, and the space reserved for the
+/// rest, are kept. [`reserve_download`] resumes it. Returns `false` if no download was running.
+pub async fn pause_download(pool: &SqlitePool, local_id: i64) -> Result<bool, String> {
+    let paused = sqlx::query(
+        "UPDATE circle_attachments SET state = 'paused', updated_at = unixepoch()
+         WHERE local_id = ? AND purpose = 'wanted' AND state IN ('queued', 'downloading')",
+    )
+    .bind(local_id)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("db pause attachment failed: {e}"))?;
+    Ok(paused.rows_affected() == 1)
 }
 
 /// Remove this node's chunks but keep the manifest, so the file can be downloaded again.
-// The delete route (V11) will use it.
-#[cfg_attr(not(test), allow(dead_code))]
+///
+/// The chunks are overwritten, since SQLite otherwise leaves deleted data in the database file, and
+/// the manifest that stays holds the key to it. The database file itself does not shrink.
 pub async fn delete_attachment_data(pool: &SqlitePool, local_id: i64) -> Result<(), String> {
     let err = |e| format!("db delete attachment failed: {e}");
-    let mut tx = pool.begin().await.map_err(err)?;
+    let mut conn = pool.acquire().await.map_err(err)?;
+    sqlx::query("PRAGMA secure_delete = ON").execute(&mut *conn).await.map_err(err)?;
+    let mut tx = conn.begin().await.map_err(err)?;
     sqlx::query(
         "UPDATE circle_attachments SET state = ?, purpose = ?, updated_at = unixepoch() WHERE local_id = ? AND state <> ?",
     )
@@ -583,8 +678,6 @@ pub async fn read_chunk(
 }
 
 /// One chunk of the original file. Reads and decrypts only that chunk.
-// Playback (V9) will use it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub async fn read_plain_chunk(
     pool: &SqlitePool,
     vault: Option<&Vault>,
@@ -751,7 +844,7 @@ pub async fn missing_chunks(pool: &SqlitePool, att: &StoredAttachment) -> Result
 // --- Storage cap ---
 
 /// Attachment data counted against a Circle's cap. Relay chunks are excluded.
-#[derive(FromRow, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(FromRow, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CircleUsage {
     /// Bytes of chunk data in `chat.db`.
     pub stored: i64,
@@ -774,8 +867,7 @@ fn usage_sql() -> (String, String) {
     (stored.to_string(), reserved)
 }
 
-// The storage display (V11) will use it. The caps are enforced in SQL.
-#[cfg_attr(not(test), allow(dead_code))]
+/// For display. The caps are enforced in SQL.
 pub async fn circle_usage(pool: &SqlitePool, circle_id: &str) -> Result<CircleUsage, String> {
     let (stored, reserved) = usage_sql();
     sqlx::query_as(&format!("SELECT {stored} AS stored, {reserved} AS reserved"))
@@ -837,7 +929,7 @@ impl AttachmentLimits {
 #[derive(Debug, PartialEq, Eq)]
 pub enum DownloadError {
     NotFound,
-    /// Already downloaded, in progress, or paused.
+    /// Already downloaded or in progress.
     AlreadyOpen,
     /// The Circle's storage cap is reached.
     StorageFull(String),
@@ -858,6 +950,8 @@ impl std::fmt::Display for DownloadError {
 /// not fit under the Circle's cap. The check and the change are one statement, so two downloads
 /// cannot both claim the last of the space. The transfer worker does the rest.
 ///
+/// Also resumes a paused download, whose space is still reserved.
+///
 /// A file held for another member becomes the user's own: its chunks then count against the
 /// Circle's cap instead of the relay cap, and no longer expire.
 pub async fn reserve_download(
@@ -869,10 +963,11 @@ pub async fn reserve_download(
     let updated = sqlx::query(&format!(
         "UPDATE circle_attachments SET state = 'queued', purpose = 'wanted', updated_at = unixepoch()
          WHERE circle_id = ?1 AND local_id = ?2
-             AND (state IN ('remote', 'failed', 'unavailable', 'deleted') OR purpose = 'relay')
-             AND {stored} + {reserved} + (chunk_size + {STORED_CHUNK_OVERHEAD}) * (chunk_count - CASE
-                 WHEN purpose = 'relay' THEN 0
-                 ELSE (SELECT COUNT(*) FROM circle_attachment_chunks c WHERE c.local_id = ?2) END) <= ?3"
+             AND (state IN ('remote', 'paused', 'failed', 'unavailable', 'deleted') OR purpose = 'relay')
+             AND (state = 'paused'
+                 OR {stored} + {reserved} + (chunk_size + {STORED_CHUNK_OVERHEAD}) * (chunk_count - CASE
+                     WHEN purpose = 'relay' THEN 0
+                     ELSE (SELECT COUNT(*) FROM circle_attachment_chunks c WHERE c.local_id = ?2) END) <= ?3)"
     ))
     .bind(&att.circle_id)
     .bind(att.local_id)
@@ -1788,6 +1883,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_overwrites_the_chunks_in_the_database_file() {
+        let dir = std::env::temp_dir().join(format!("hearth-delete-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("chat.db");
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let pool = SqlitePoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+        init_circle_tables(&pool).await.unwrap();
+        sqlx::query("INSERT INTO circles (circle_id, name, ciphersuite) VALUES (?, 'n', 'x')")
+            .bind(CIRCLE)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let att = sent(&pool, None, "env", &sample_file(LARGE + 1)).await;
+        let mut samples = Vec::new();
+        for index in 0..2 {
+            let chunk = read_chunk(&pool, None, &att, index).await.unwrap().unwrap();
+            samples.extend((0..chunk.len() - 32).step_by(LARGE / 8).map(|at| chunk[at..at + 32].to_vec()));
+        }
+        let left = || {
+            let file = std::fs::read(&path).unwrap();
+            samples.iter().filter(|s| file.windows(32).any(|w| w == &s[..])).count()
+        };
+        assert_eq!(left(), samples.len());
+        delete_attachment_data(&pool, att.local_id).await.unwrap();
+        assert_eq!(left(), 0);
+        pool.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn circle_cap_counts_stored_chunks_and_open_downloads() {
         let pool = pool_with_circle().await;
         let vault = test_vault(Some("passphrase"));
@@ -1839,6 +1964,14 @@ pub(crate) mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        assert_eq!(circle_usage(&pool, CIRCLE).await.unwrap(), usage(1, 1));
+
+        // Pausing keeps the reservation, so resuming always fits, and counts it only once
+        assert!(pause_download(&pool, second.local_id).await.unwrap());
+        assert!(!pause_download(&pool, second.local_id).await.unwrap(), "paused twice");
+        assert!(!pause_download(&pool, own.local_id).await.unwrap(), "paused an own file");
+        assert_eq!(circle_usage(&pool, CIRCLE).await.unwrap(), usage(1, 1));
+        reserve_download(&pool, &second, &limits).await.unwrap();
         assert_eq!(circle_usage(&pool, CIRCLE).await.unwrap(), usage(1, 1));
 
         // Deleting frees space

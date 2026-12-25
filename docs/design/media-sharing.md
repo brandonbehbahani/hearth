@@ -1,6 +1,6 @@
 # Design: larger file and media sharing with in-interface playback
 
-- **Status:** Approved by Brandon on 2026-12-25 with all recommended defaults: 100 MiB maximum file; 1 GiB cap per Circle; 512 KiB chunks (64 KiB for tiny files); inline MP4, WebM, MP3, M4A, Ogg, WAV, PNG, JPEG, WebP, and GIF; no Lantern relay; pull, push, and store-and-forward through members; member relay on by default (256 MiB, 24 h) with an off switch; click to download; binary frames; photo metadata stripped by re-encoding, with "send original"; no passphrase requirement, but a warning. Storage, sealing, the manifest, and engine-level sending (§3–§5) are implemented in `src/attachments.rs`, the upload route (§9) in `src/upload.rs`, and the transfer protocol and worker (§6) in `src/transfer.rs` and `src/peer_http.rs`; the playback and UI parts are not.
+- **Status:** Approved by Brandon on 2026-12-25 with all recommended defaults: 100 MiB maximum file; 1 GiB cap per Circle; 512 KiB chunks (64 KiB for tiny files); inline MP4, WebM, MP3, M4A, Ogg, WAV, PNG, JPEG, WebP, and GIF; no Lantern relay; pull, push, and store-and-forward through members; member relay on by default (256 MiB, 24 h) with an off switch; click to download; binary frames; photo metadata stripped by re-encoding, with "send original"; no passphrase requirement, but a warning. Storage, sealing, the manifest, and engine-level sending (§3–§5) are implemented in `src/attachments.rs`, the upload route (§9) in `src/upload.rs`, and the transfer protocol and worker (§6) in `src/transfer.rs` and `src/peer_http.rs`; serving (§10) in `src/media.rs`, and the controls and page (§11–§13) in `src/upload.rs` and `assets/app.js`.
 - **Covers:** `TODO.md` section 2 (V1–V13, with V9 and V13 as worded in PR #3).
 - **Date:** 2026-12-25
 - **Decisions needed:** listed in [§16](#16-decisions-for-brandon), each with a recommended default.
@@ -398,7 +398,7 @@ If relay support is added later, use a separate table, quota, and opt-in on the 
 
 ## 9. Upload (V8)
 
-**As built:** `src/upload.rs`, without the UI. An optional `mime` field was added, and `Origin` may be missing, since clients other than browsers do not send it. The Download route of §11, `POST /circles/:id/attachments/:manifest_envelope_id/download`, is in the same file with the same guard.
+**As built:** `src/upload.rs`, and the "Attach" panel in `assets/app.js`. An optional `mime` field was added, and `Origin` may be missing, since clients other than browsers do not send it. The Download route of §11, `POST /circles/:id/attachments/:manifest_envelope_id/download`, is in the same file with the same guard.
 
 **Proposed** route on `ui_app` **only** *(new)*: `POST /circles/:id/attachments`, `multipart/form-data`. It must never be on `p2p_app`, which Tor peers reach, and which `HEARTH_LAN_SYNC=1` binds to `0.0.0.0` (`src/main.rs:184-188`).
 
@@ -424,6 +424,17 @@ Apply both to every new attachment route that changes state, including Download 
 **Progress.** `fetch` does not report upload progress. Use `XMLHttpRequest` with `upload.onprogress`; `connect-src 'self'` allows it.
 
 ## 10. Serving and playback (V9)
+
+**As built:** `src/media.rs`, as designed, with these details:
+
+- `409` also covers a file held only for another member, until the user downloads it.
+- `HEAD` works and ignores `Range`. The page uses it to learn the type, and so which element to create.
+- `?download=1` forces `Content-Disposition: attachment`. A request with `If-Range` gets the whole file, since responses carry no validator.
+- Range parsing is about 30 lines in `parse_range`, so `http-range-header` was not needed.
+- MP4 is recognized by its major brand only. QuickTime (`qt  `), HEIC, and AVIF are download-only, so `.mov` files from an iPhone do not play inline.
+- `security_headers` adds its policy only if the handler set none. `media-src 'self'` was added to the page policy.
+- If a chunk cannot be read midway, for example after a delete, the connection ends early.
+- Chrome kept no video bytes in its profile directory after playback. Firefox and Safari were not checked.
 
 **Proposed** route on `ui_app` only *(new)*: `GET /circles/:id/attachments/:manifest_envelope_id/content`. Until every chunk is present it returns `409`.
 
@@ -501,6 +512,15 @@ Send `Content-Disposition: attachment; filename="<ASCII fallback>"; filename*=UT
 
 ## 11. Transfer states and controls (V10, V13)
 
+**As built:** the routes are in `src/upload.rs` and the cards in `assets/app.js`, with these differences:
+
+- Cancel uses the `DELETE` route, so a cancelled download shows as "Deleted from this device".
+- Resume uses the download route. A paused download keeps its reserved space, so resuming always fits.
+- The list also returns the Circle's storage use and limits. A file held only for another member is listed as `remote`.
+- `failed` has one cause: the file does not match its manifest. A full Circle refuses the click with `507`, and the card shows the message.
+- An upload in progress is listed without an ID or name. The sender sees its progress in the panel, not in the feed.
+- A file chosen for one Circle is dropped when the user switches to another. An upload already running keeps its Circle.
+
 | State | Shown as | Actions |
 | :--- | :--- | :--- |
 | `uploading` | "Preparing… 40%" (sender only) | Cancel |
@@ -523,6 +543,11 @@ Send `Content-Disposition: attachment; filename="<ASCII fallback>"; filename*=UT
 
 ## 12. Deletion and storage limits (V11)
 
+**As built:** `DELETE` and the caps work as described below. Two notes:
+
+- Chunks are overwritten on delete with `PRAGMA secure_delete`. SQLite otherwise leaves them in `chat.db`, where the kept manifest still has their key. The database file does not shrink.
+- **Not built:** refusing downloads when free disk space is low.
+
 - **Delete is local.** It removes this node's chunks and keeps the manifest row as `deleted`, so the message still makes sense and the file can be fetched again. The UI says: *"Removes the file from this device. Other members keep their copies."*
 - **Delete stops sharing.** A node without chunks cannot serve them. If the author deletes before anyone downloads, the file is gone; warn them.
 - **Per-Circle cap** counts stored bytes plus what active downloads still need. A download that would exceed it is refused **before** it starts. Uploads count too.
@@ -541,6 +566,8 @@ Send `Content-Disposition: attachment; filename="<ASCII fallback>"; filename*=UT
 **When a member joins,** they cannot decrypt earlier manifests, so they do not see earlier files. Share again if needed.
 
 ## 13. Privacy costs (V3)
+
+**As built:** the UI text below is in the page. If a photo cannot be re-encoded, nothing is sent and the page offers "Send original". Animated PNG is sent unchanged, like GIF.
 
 | Cost | Detail | Mitigation in this design |
 | :--- | :--- | :--- |

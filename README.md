@@ -184,6 +184,10 @@ Hearth/
 - `POST /circles/:id/invite` — Issue a signed single-use `MemberVouch` invite URI (and authorize a Tor client key)
 - `POST /circles/join` — Redeem a `MemberVouch` invite URI over Tor
 - `GET /circles/:id/messages` / `POST /circles/:id/messages` — Read or send hybrid PQ MLS encrypted messages
+- `GET /circles/:id/attachments` / `POST /circles/:id/attachments` — List files with their transfer state, or send one (multipart, at most 100 MiB)
+- `GET /circles/:id/attachments/:manifest_envelope_id/content` — Play or save a downloaded file (supports `Range`; `?download=1` to save)
+- `POST /circles/:id/attachments/:manifest_envelope_id/download`, `/pause` — Queue, resume, or pause a download
+- `DELETE /circles/:id/attachments/:manifest_envelope_id` — Remove a file from this device only
 - `POST /circles/:id/remove` — Evict a member (rotates MLS epoch + revokes Tor discovery key)
 - `GET /circles/:id/members/:peer_id/safety-number` — Compute symmetric 60-digit Safety Number + SVG QR code
 - `POST /circles/:id/members/:peer_id/verify` — Mark or unmark a Circle member as verified in person

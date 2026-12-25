@@ -1,8 +1,12 @@
-//! Attachment routes for the local UI. Design: `docs/design/media-sharing.md` sections 9 and 11.
+//! Attachment routes for the local UI. Design: `docs/design/media-sharing.md` sections 9 to 12.
 //!
 //! - `POST /circles/:id/attachments`: upload a file and announce it to a Circle.
-//! - `POST /circles/:id/attachments/:manifest_envelope_id/download`: queue a download, which the
-//!   transfer worker then carries out.
+//! - `GET /circles/:id/attachments`: the state of every attachment in a Circle.
+//! - `POST /circles/:id/attachments/:manifest_envelope_id/download`: queue or resume a download,
+//!   which the transfer worker then carries out.
+//! - `POST /circles/:id/attachments/:manifest_envelope_id/pause`: pause a download.
+//! - `DELETE /circles/:id/attachments/:manifest_envelope_id`: remove the file from this node only.
+//! - `GET /circles/:id/attachments/:manifest_envelope_id/content`: the file; see `src/media.rs`.
 //!
 //! Add [`router`] to the UI router only, never to the P2P router, which Tor peers can reach.
 
@@ -13,7 +17,7 @@ use axum::{
     http::{header, HeaderMap, HeaderName, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{delete, get, post},
     Json, Router,
 };
 use futures::TryStreamExt;
@@ -22,7 +26,10 @@ use sqlx::SqlitePool;
 use tokio::sync::Mutex;
 use tokio_util::io::StreamReader;
 
-use crate::attachments::{self, AttachmentLimits, DownloadError, TransferState, UploadError, UploadInfo};
+use crate::attachments::{
+    self, AttachmentLimits, AttachmentProgress, CircleUsage, DownloadError, Purpose,
+    StoredAttachment, TransferState, UploadError, UploadInfo,
+};
 use crate::circles::{CircleEngine, CircleMessageRecord};
 use crate::vault::Vault;
 
@@ -35,7 +42,7 @@ const REQUEST_HEADER: &str = "x-hearth-request";
 const ALLOWED_HOSTS: [&str; 2] = ["127.0.0.1:3000", "localhost:3000"];
 const ALLOWED_ORIGINS: [&str; 2] = ["http://127.0.0.1:3000", "http://localhost:3000"];
 
-type HttpError = (StatusCode, String);
+pub(crate) type HttpError = (StatusCode, String);
 
 #[derive(Clone)]
 pub struct UploadState {
@@ -61,13 +68,29 @@ struct UploadOutput {
 pub fn router<S: Clone + Send + Sync + 'static>(state: UploadState) -> Router<S> {
     let body_limit = DefaultBodyLimit::max(state.max_body_bytes() as usize);
     // The guard is the outer layer, so a refused request's body is never read
-    let route = post(upload_attachment)
+    let guard = || middleware::from_fn(require_local_ui);
+    let collection = post(upload_attachment)
         .layer(body_limit)
-        .layer(middleware::from_fn(require_local_ui));
-    let download = post(download_attachment).layer(middleware::from_fn(require_local_ui));
+        .layer(guard())
+        .get(list_attachments);
     Router::new()
-        .route("/circles/:id/attachments", route)
-        .route("/circles/:id/attachments/:manifest_envelope_id/download", download)
+        .route("/circles/:id/attachments", collection)
+        .route(
+            "/circles/:id/attachments/:manifest_envelope_id",
+            delete(delete_attachment).layer(guard()),
+        )
+        .route(
+            "/circles/:id/attachments/:manifest_envelope_id/download",
+            post(download_attachment).layer(guard()),
+        )
+        .route(
+            "/circles/:id/attachments/:manifest_envelope_id/pause",
+            post(pause_attachment).layer(guard()),
+        )
+        .route(
+            "/circles/:id/attachments/:manifest_envelope_id/content",
+            get(crate::media::attachment_content),
+        )
         .with_state(state)
 }
 
@@ -137,14 +160,7 @@ async fn receive_upload(
     mut multipart: Multipart,
 ) -> Result<UploadOutput, HttpError> {
     let pool = &state.pool;
-    let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM circles WHERE circle_id = ?")
-        .bind(&circle_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db read circle failed: {e}")))?;
-    if known.is_none() {
-        return Err((StatusCode::NOT_FOUND, "circle not found".into()));
-    }
+    require_circle(pool, &circle_id).await?;
 
     // The file is stored as it arrives, so everything about it has to come first
     let (mut author_name, mut caption, mut mime) = (None, None, None);
@@ -191,7 +207,7 @@ async fn receive_upload(
     if let Err(e) = end {
         attachments::discard_upload(pool, upload.local_id)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            .map_err(internal)?;
         return Err(e);
     }
 
@@ -206,6 +222,31 @@ async fn receive_upload(
         manifest_envelope_id: message.envelope_id.clone(),
         message,
     })
+}
+
+async fn require_circle(pool: &SqlitePool, circle_id: &str) -> Result<(), HttpError> {
+    let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM circles WHERE circle_id = ?")
+        .bind(circle_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| internal(format!("db read circle failed: {e}")))?;
+    known.map(|_| ()).ok_or_else(|| (StatusCode::NOT_FOUND, "circle not found".into()))
+}
+
+pub(crate) fn internal(e: String) -> HttpError {
+    (StatusCode::INTERNAL_SERVER_ERROR, e)
+}
+
+/// The attachment, or a 404.
+pub(crate) async fn find_attachment(
+    state: &UploadState,
+    circle_id: &str,
+    manifest_envelope_id: &str,
+) -> Result<StoredAttachment, HttpError> {
+    attachments::get_attachment(&state.pool, state.vault.as_deref(), circle_id, manifest_envelope_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, DownloadError::NotFound.to_string()))
 }
 
 async fn read_text(mut field: Field<'_>) -> Result<String, HttpError> {
@@ -253,25 +294,108 @@ fn upload_error(e: UploadError) -> HttpError {
     (status, e.to_string())
 }
 
-// --- Download ---
+// --- List ---
+
+/// One attachment, as the page needs it. Never add the manifest itself, which holds the file key.
+#[derive(Serialize)]
+struct AttachmentOutput {
+    /// Null for an upload that has not been sent yet, as are the fields from its manifest.
+    manifest_envelope_id: Option<String>,
+    author_peer_id: Option<String>,
+    state: TransferState,
+    purpose: Purpose,
+    name: Option<String>,
+    size: Option<u64>,
+    /// The sender's claim, for display only.
+    mime: Option<String>,
+    caption: Option<String>,
+    chunks_present: u32,
+    chunk_count: Option<u32>,
+    bytes_present: Option<u64>,
+}
+
+impl From<AttachmentProgress> for AttachmentOutput {
+    fn from(progress: AttachmentProgress) -> Self {
+        let att = progress.attachment;
+        Self {
+            manifest_envelope_id: Some(att.manifest_envelope_id),
+            author_peer_id: Some(att.author_peer_id),
+            // Chunks held for another member are not a download of the user's
+            state: if att.purpose == Purpose::Relay { TransferState::Remote } else { att.state },
+            purpose: att.purpose,
+            name: Some(att.manifest.name),
+            size: Some(att.manifest.size),
+            mime: Some(att.manifest.mime),
+            caption: att.manifest.caption,
+            chunks_present: progress.chunks_present,
+            chunk_count: Some(att.manifest.chunk_count),
+            bytes_present: Some(progress.bytes_present),
+        }
+    }
+}
 
 #[derive(Serialize)]
-struct DownloadOutput {
+struct StorageOutput {
+    #[serde(flatten)]
+    usage: CircleUsage,
+    circle_cap_bytes: u64,
+    max_file_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct ListOutput {
+    attachments: Vec<AttachmentOutput>,
+    storage: StorageOutput,
+}
+
+async fn list_attachments(
+    State(state): State<UploadState>,
+    Path(circle_id): Path<String>,
+) -> Result<Response, HttpError> {
+    let pool = &state.pool;
+    require_circle(pool, &circle_id).await?;
+    let announced = attachments::list_attachments(pool, state.vault.as_deref(), &circle_id)
+        .await
+        .map_err(internal)?;
+    let uploading = attachments::unsent_upload_chunks(pool, &circle_id).await.map_err(internal)?;
+    let uploading = uploading.into_iter().map(|chunks_present| AttachmentOutput {
+        manifest_envelope_id: None,
+        author_peer_id: None,
+        state: TransferState::Uploading,
+        purpose: Purpose::Own,
+        name: None,
+        size: None,
+        mime: None,
+        caption: None,
+        chunks_present,
+        chunk_count: None,
+        bytes_present: None,
+    });
+    let output = ListOutput {
+        attachments: announced.into_iter().map(AttachmentOutput::from).chain(uploading).collect(),
+        storage: StorageOutput {
+            usage: attachments::circle_usage(pool, &circle_id).await.map_err(internal)?,
+            circle_cap_bytes: state.limits.circle_cap_bytes,
+            max_file_bytes: state.limits.max_file_size(),
+        },
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(output)).into_response())
+}
+
+// --- Download, pause, delete ---
+
+#[derive(Serialize)]
+struct StateOutput {
     state: TransferState,
 }
 
-/// Queue a download. Chunks start to move on the transfer worker's next round, not at once: like
-/// messages, so that the network does not show when somebody clicked.
+/// Queue a download, or resume a paused one. Chunks start to move on the transfer worker's next
+/// round, not at once: like messages, so that the network does not show when somebody clicked.
 async fn download_attachment(
     State(state): State<UploadState>,
     Path((circle_id, manifest_envelope_id)): Path<(String, String)>,
-) -> Result<(StatusCode, Json<DownloadOutput>), HttpError> {
-    let internal = |e| (StatusCode::INTERNAL_SERVER_ERROR, e);
-    let vault = state.vault.as_deref();
-    let att = attachments::get_attachment(&state.pool, vault, &circle_id, &manifest_envelope_id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, DownloadError::NotFound.to_string()))?;
+) -> Result<(StatusCode, Json<StateOutput>), HttpError> {
+    let att = find_attachment(&state, &circle_id, &manifest_envelope_id).await?;
     attachments::reserve_download(&state.pool, &att, &state.limits).await.map_err(|e| {
         let status = match e {
             DownloadError::NotFound => StatusCode::NOT_FOUND,
@@ -281,14 +405,40 @@ async fn download_attachment(
         };
         (status, e.to_string())
     })?;
-    Ok((StatusCode::ACCEPTED, Json(DownloadOutput { state: TransferState::Queued })))
+    Ok((StatusCode::ACCEPTED, Json(StateOutput { state: TransferState::Queued })))
+}
+
+async fn pause_attachment(
+    State(state): State<UploadState>,
+    Path((circle_id, manifest_envelope_id)): Path<(String, String)>,
+) -> Result<Json<StateOutput>, HttpError> {
+    let att = find_attachment(&state, &circle_id, &manifest_envelope_id).await?;
+    if !attachments::pause_download(&state.pool, att.local_id).await.map_err(internal)? {
+        return Err((StatusCode::CONFLICT, "this attachment is not downloading".into()));
+    }
+    Ok(Json(StateOutput { state: TransferState::Paused }))
+}
+
+/// Remove the file from this node, or cancel its download. Other members keep their copies, and
+/// it can be downloaded again while one of them has it.
+async fn delete_attachment(
+    State(state): State<UploadState>,
+    Path((circle_id, manifest_envelope_id)): Path<(String, String)>,
+) -> Result<Json<StateOutput>, HttpError> {
+    let att = find_attachment(&state, &circle_id, &manifest_envelope_id).await?;
+    // The page shows a file held for another member as not downloaded, so treat it that way
+    if att.state == TransferState::Remote || att.purpose == Purpose::Relay {
+        return Err((StatusCode::CONFLICT, "this attachment is not on this device".into()));
+    }
+    attachments::delete_attachment_data(&state.pool, att.local_id).await.map_err(internal)?;
+    Ok(Json(StateOutput { state: TransferState::Deleted }))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::attachments::tests::{sample_file, sample_manifest};
-    use crate::attachments::{get_attachment, read_plain_chunk, verify_file, Purpose};
+    use crate::attachments::{get_attachment, read_plain_chunk, verify_file};
     use crate::transfer::{TransferConfig, Transfers};
     use axum::body::{to_bytes, Body};
     use axum::http::Method;
@@ -301,13 +451,13 @@ mod tests {
     const BOUNDARY: &str = "hearth-test-boundary";
     const KIB: usize = 1024;
 
-    struct Node {
-        state: UploadState,
-        circle_id: String,
+    pub(crate) struct Node {
+        pub(crate) state: UploadState,
+        pub(crate) circle_id: String,
     }
 
     impl Node {
-        async fn new(limits: AttachmentLimits) -> Self {
+        pub(crate) async fn new(limits: AttachmentLimits) -> Self {
             let pool = SqlitePoolOptions::new()
                 .max_connections(1)
                 .connect("sqlite::memory:")
@@ -638,8 +788,187 @@ mod tests {
         assert_eq!(node.send(request("second")).await.0, StatusCode::INSUFFICIENT_STORAGE);
     }
 
+    impl Node {
+        /// A request to one attachment that passes the guard.
+        fn action(&self, method: Method, id: &str, action: &str) -> Request {
+            let mut req = self.request("");
+            *req.method_mut() = method;
+            *req.uri_mut() = format!("{}/{id}{action}", self.uri()).parse().unwrap();
+            req
+        }
+
+        async fn list(&self) -> serde_json::Value {
+            let req = Request::get(self.uri()).body(Body::empty()).unwrap();
+            let (status, body) = self.send(req).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(!body.contains("file_key") && !body.contains("chunk_hashes"), "{body}");
+            serde_json::from_str(&body).unwrap()
+        }
+
+        async fn set_state(&self, id: &str, state: &str, purpose: &str) {
+            sqlx::query("UPDATE circle_attachments SET state = ?, purpose = ? WHERE manifest_envelope_id = ?")
+                .bind(state)
+                .bind(purpose)
+                .bind(id)
+                .execute(&self.state.pool)
+                .await
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
-    async fn p2p_router_has_no_upload_route() {
+    async fn list_reports_every_state_and_progress() {
+        let node = Node::new(AttachmentLimits::default()).await;
+        let UploadState { pool, vault, .. } = &node.state;
+        let empty = node.list().await;
+        assert_eq!(empty["attachments"], serde_json::json!([]));
+        assert_eq!(
+            empty["storage"],
+            serde_json::json!({
+                "stored": 0, "reserved": 0, "circle_cap_bytes": 1u64 << 30, "max_file_bytes": 100 << 20,
+            })
+        );
+
+        let size = 2 * 512 * KIB + 100;
+        let info = UploadInfo { name: "tour.mp4", mime: "video/mp4", caption: "Our garden" };
+        let id = node.send_file(info, &sample_file(size)).await;
+        attachments::store_received_manifest(pool, vault.as_deref(), &node.circle_id, "theirs", "bob", &sample_manifest())
+            .await
+            .unwrap();
+        let list = node.list().await;
+        let own_peer_id = node.state.circle_engine.lock().await.peer_id().to_string();
+        assert_eq!(
+            list["attachments"],
+            serde_json::json!([{
+                "manifest_envelope_id": id, "author_peer_id": own_peer_id,
+                "state": "ready", "purpose": "own",
+                "name": "tour.mp4", "size": size, "mime": "video/mp4", "caption": "Our garden",
+                "chunks_present": 3, "chunk_count": 3, "bytes_present": size,
+            }, {
+                "manifest_envelope_id": "theirs", "author_peer_id": "bob",
+                "state": "remote", "purpose": "none",
+                "name": "cat.png", "size": 1000, "mime": "image/png", "caption": null,
+                "chunks_present": 0, "chunk_count": 1, "bytes_present": 0,
+            }])
+        );
+        assert!(list["storage"]["stored"].as_u64().unwrap() > size as u64);
+
+        for state in ["queued", "downloading", "paused", "ready", "failed", "unavailable", "deleted"] {
+            node.set_state("theirs", state, "wanted").await;
+            assert_eq!(node.list().await["attachments"][1]["state"], state);
+        }
+        // Held for another member: the user has not downloaded it
+        node.set_state("theirs", "ready", "relay").await;
+        let relayed = &node.list().await["attachments"][1];
+        assert_eq!((relayed["state"].as_str(), relayed["purpose"].as_str()), (Some("remote"), Some("relay")));
+
+        // Only the last chunk is short
+        for (gone, bytes) in [(1, 512 * KIB + 100), (2, 512 * KIB)] {
+            sqlx::query("DELETE FROM circle_attachment_chunks WHERE chunk_index = ?").bind(gone).execute(pool).await.unwrap();
+            assert_eq!(node.list().await["attachments"][0]["bytes_present"], bytes);
+        }
+
+        // An upload in progress has no manifest yet, and a damaged row hides only itself
+        attachments::store_upload(pool, vault.as_deref(), &node.circle_id, info, &b"x"[..], &node.state.limits)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE circle_attachments SET meta_sealed = x'00' WHERE manifest_envelope_id = 'theirs'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let list = node.list().await;
+        let states: Vec<_> = list["attachments"].as_array().unwrap().iter().map(|a| &a["state"]).collect();
+        assert_eq!(states, ["ready", "uploading"]);
+        assert!(list["attachments"][1]["manifest_envelope_id"].is_null());
+
+        let unknown = Request::get("/circles/00/attachments").body(Body::empty()).unwrap();
+        assert_eq!(node.send(unknown).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_a_download() {
+        // Room for one small chunk, all of it taken by the paused download
+        let limits = AttachmentLimits { circle_cap_bytes: 66 * KIB as u64, ..Default::default() };
+        let node = Node::new(limits).await;
+        attachments::store_received_manifest(&node.state.pool, None, &node.circle_id, "a", "bob", &sample_manifest())
+            .await
+            .unwrap();
+        let post = |action: &str| node.send(node.action(Method::POST, "a", action));
+        assert_eq!(post("/pause").await.0, StatusCode::CONFLICT, "nothing to pause");
+        assert_eq!(post("/download").await.0, StatusCode::ACCEPTED);
+        assert_eq!(post("/pause").await, (StatusCode::OK, r#"{"state":"paused"}"#.into()));
+        assert_eq!(post("/pause").await.0, StatusCode::CONFLICT);
+        assert_eq!(post("/download").await, (StatusCode::ACCEPTED, r#"{"state":"queued"}"#.into()));
+        assert_eq!(node.list().await["attachments"][0]["state"], "queued");
+        let unknown = node.action(Method::POST, "unknown", "/pause");
+        assert_eq!(node.send(unknown).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_chunks_and_allows_another_download() {
+        let node = Node::new(AttachmentLimits::default()).await;
+        let UploadState { pool, vault, .. } = &node.state;
+        let vault = vault.as_deref();
+        let data = sample_file(600 * KIB);
+        let id = node.send_file(crate::attachments::tests::info("tour.mp4"), &data).await;
+        let other = node.send_file(crate::attachments::tests::info("other.mp4"), b"other").await;
+        let att = get_attachment(pool, vault, &node.circle_id, &id).await.unwrap().unwrap();
+        let mut elsewhere = Vec::new();
+        for index in 0..att.manifest.chunk_count {
+            elsewhere.push(attachments::read_chunk(pool, vault, &att, index).await.unwrap().unwrap());
+        }
+        assert_eq!(node.count("circle_attachment_chunks").await, 3);
+
+        let delete = |id: &str| node.send(node.action(Method::DELETE, id, ""));
+        for _ in 0..2 {
+            assert_eq!(delete(&id).await, (StatusCode::OK, r#"{"state":"deleted"}"#.into()));
+            assert_eq!(node.count("circle_attachment_chunks").await, 1, "only the other file is left");
+        }
+        assert_eq!(node.content(Method::GET, &id, "", None).await.status(), StatusCode::CONFLICT);
+        assert_eq!(node.content(Method::GET, &other, "", None).await.status(), StatusCode::OK);
+        let listed = &node.list().await["attachments"][0];
+        assert_eq!((listed["state"].as_str(), listed["name"].as_str()), (Some("deleted"), Some("tour.mp4")));
+        assert_eq!(node.count("circle_messages").await, 2, "the message stays");
+
+        // Fetch it again, as the transfer worker would
+        assert_eq!(node.send(node.action(Method::POST, &id, "/download")).await.0, StatusCode::ACCEPTED);
+        for (index, chunk) in elsewhere.iter().enumerate() {
+            attachments::store_received_chunk(pool, vault, &att, index as u32, chunk).await.unwrap();
+        }
+        assert!(attachments::finish_download(pool, vault, &att).await.unwrap());
+        let response = node.content(Method::GET, &id, "", None).await;
+        assert!(to_bytes(response.into_body(), usize::MAX).await.unwrap() == data);
+
+        // Nothing of the user's to delete
+        attachments::store_received_manifest(pool, vault, &node.circle_id, "theirs", "bob", &sample_manifest())
+            .await
+            .unwrap();
+        assert_eq!(delete("theirs").await.0, StatusCode::CONFLICT);
+        node.set_state("theirs", "downloading", "relay").await;
+        assert_eq!(delete("theirs").await.0, StatusCode::CONFLICT);
+        assert_eq!(delete("unknown").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn every_state_changing_route_has_the_guard() {
+        let node = Node::new(AttachmentLimits::default()).await;
+        let id = node.send_file(crate::attachments::tests::info("a.mp4"), b"data").await;
+        for (method, action) in [(Method::DELETE, ""), (Method::POST, "/download"), (Method::POST, "/pause")] {
+            for (name, value) in [(REQUEST_HEADER, "0"), ("origin", "null"), ("host", "evil.example")] {
+                let mut req = node.action(method.clone(), &id, action);
+                req.headers_mut().insert(name, value.parse().unwrap());
+                assert_eq!(node.send(req).await.0, StatusCode::FORBIDDEN, "{method} {action} {name}");
+            }
+            let mut req = node.action(method.clone(), &id, action);
+            req.headers_mut().remove(REQUEST_HEADER);
+            assert_eq!(node.send(req).await.0, StatusCode::FORBIDDEN, "{method} {action}");
+        }
+        assert_eq!(node.list().await["attachments"][0]["state"], "ready");
+        assert_eq!(node.count("circle_attachment_chunks").await, 1);
+    }
+
+    #[tokio::test]
+    async fn p2p_router_has_no_ui_attachment_routes() {
         let node = Node::new(AttachmentLimits::default()).await;
         let UploadState { pool, vault, circle_engine, .. } = node.state.clone();
         let config = TransferConfig::from_env(std::time::Duration::ZERO);
@@ -647,10 +976,21 @@ mod tests {
         let p2p = crate::p2p_router(crate::P2pState { pool, circle_engine }, transfers);
         let (status, _) = send(p2p.clone(), node.request(upload_form(b"data"))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let mut download = node.request("");
-        *download.uri_mut() = format!("{}/x/download", node.uri()).parse().unwrap();
-        assert_eq!(send(p2p.clone(), download).await.0, StatusCode::NOT_FOUND);
         node.assert_nothing_stored("p2p").await;
+        let id = node.send_file(crate::attachments::tests::info("a.mp4"), b"data").await;
+        let mut list = node.request("");
+        *list.method_mut() = Method::GET;
+        for req in [
+            list,
+            node.action(Method::DELETE, &id, ""),
+            node.action(Method::POST, &id, "/download"),
+            node.action(Method::POST, &id, "/pause"),
+            node.action(Method::GET, &id, "/content"),
+            node.action(Method::HEAD, &id, "/content"),
+        ] {
+            let context = format!("{} {}", req.method(), req.uri());
+            assert_eq!(send(p2p.clone(), req).await.0, StatusCode::NOT_FOUND, "{context}");
+        }
 
         // The router under test is the real one: its own routes answer
         let mut sync = node.request("{}");
