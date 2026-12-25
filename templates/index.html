@@ -173,8 +173,42 @@
     </main>
 
     <footer>
+        <form id="attach-panel" class="attach-panel hidden">
+            <div id="attach-title" class="members-title">SEND A FILE</div>
+            <div class="attach-fields">
+                <div class="input-group">
+                    <label for="attach-name-input">File name (visible to everyone in the Circle)</label>
+                    <input id="attach-name-input" type="text" maxlength="120" autocomplete="off">
+                </div>
+                <div class="input-group">
+                    <label for="attach-caption-input">Caption (optional)</label>
+                    <input id="attach-caption-input" type="text" maxlength="500" autocomplete="off">
+                </div>
+            </div>
+            <label id="attach-original-toggle" class="attach-original hidden">
+                <input id="attach-original-input" type="checkbox">
+                <span id="attach-original-label">Send original</span>
+            </label>
+            <p class="attach-warning">
+                <strong>Everyone in this Circle can download and keep this file.</strong>
+                You cannot take it back, even by removing someone later.
+                Large transfers are noticeable on your network, even though the contents are encrypted.
+                Videos, audio, and documents may contain hidden details such as location or device name. Hearth does not remove them.
+                {% if !vault_encrypted %}
+                <span id="attach-no-passphrase">This node has no passphrase, so files are stored readable on this device.</span>
+                {% endif %}
+            </p>
+            <progress id="attach-progress" class="attachment-progress hidden" max="1" value="0"></progress>
+            <div id="attach-status" class="feedback" role="status"></div>
+            <div class="attachment-actions">
+                <button id="attach-send-btn" type="submit" class="action-btn action-solar" disabled>Send file</button>
+                <button id="attach-cancel-btn" type="button" class="action-btn">Cancel</button>
+            </div>
+        </form>
         <form id="circle-chat-form">
             <input id="circle-author-input" type="text" placeholder="Your name" autocomplete="off">
+            <input id="attach-file-input" type="file" class="hidden" aria-label="Choose a file to send">
+            <button id="attach-btn" type="button" title="Send a file to this Circle" disabled>Attach</button>
             <input id="circle-msg-input" type="text" placeholder="Select a Circle to send a hybrid PQ encrypted message..." autocomplete="off" disabled>
             <label class="shareable-toggle" title="Allow dual members to Bridge this message to another Circle">
                 <input id="circle-shareable-input" type="checkbox">

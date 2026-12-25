@@ -28,7 +28,7 @@ ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 rand = "0.8"
 futures = "0.3"
 chrono = "0.4"
-tokio-util = { version = "0.7", features = ["compat"] }
+tokio-util = { version = "0.7", features = ["compat", "io"] }
 tower-http = { version = "0.5", features = ["fs"] }
 chacha20poly1305 = "0.10.1"
 openmls = "0.9.2"
@@ -41,3 +41,6 @@ blake3 = "1.8"
 argon2 = "0.5"
 zeroize = "1.9"
 qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

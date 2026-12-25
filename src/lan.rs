@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
+
+use crate::peer_http::{post_json, JSON_REQUEST_TIMEOUT, LAN_CONNECT_TIMEOUT};
 
 /// Local-network administrative multicast group & port for privacy-preserving LAN discovery.
 /// Only blinded MLS-exported `circle_tag` hashes are ever broadcast — never plaintext names,
@@ -41,6 +42,8 @@ pub struct LanBeacon {
 #[derive(Default)]
 pub struct LanPeerCache {
     entries: HashMap<String, HashMap<SocketAddr, Instant>>,
+    /// Latest address for each `sender_tag`. Anyone on the network can claim a tag.
+    senders: HashMap<String, (SocketAddr, Instant)>,
 }
 
 impl LanPeerCache {
@@ -50,6 +53,10 @@ impl LanPeerCache {
         }
         let target = SocketAddr::new(src_ip, beacon.p2p_port);
         let now = Instant::now();
+        self.senders.retain(|_, (_, seen)| now.duration_since(*seen) <= LAN_PEER_TTL);
+        if beacon.sender_tag.len() == 32 && beacon.sender_tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.senders.insert(beacon.sender_tag.clone(), (target, now));
+        }
         for tag in &beacon.blinded_circle_tags {
             if tag.len() == 64 && tag.chars().all(|c| c.is_ascii_hexdigit()) {
                 self.entries
@@ -67,6 +74,12 @@ impl LanPeerCache {
         };
         map.retain(|_, seen| now.duration_since(*seen) <= LAN_PEER_TTL);
         map.keys().copied().collect()
+    }
+
+    /// Where the node with this [`derive_lan_sender_tag`] was last seen.
+    pub fn addr_for_sender(&self, sender_tag: &str) -> Option<SocketAddr> {
+        let (addr, seen) = self.senders.get(sender_tag)?;
+        (seen.elapsed() <= LAN_PEER_TTL).then_some(*addr)
     }
 }
 
@@ -118,44 +131,15 @@ pub async fn lan_post_json<Req: Serialize, Resp: serde::de::DeserializeOwned>(
     path: &str,
     payload: &Req,
 ) -> Result<Resp, String> {
-    let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+    let connect = async {
+        tokio::time::timeout(LAN_CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| "TCP connect timed out".to_string())?
+            .map_err(|e| format!("TCP connect failed: {e}"))
+    };
+    post_json(connect, &addr.to_string(), path, payload, JSON_REQUEST_TIMEOUT)
         .await
-        .map_err(|_| "LAN TCP connect timed out".to_string())?
-        .map_err(|e| format!("LAN TCP connect failed: {e}"))?;
-
-    let request = format!(
-        "POST {path} HTTP/1.1\r\n\
-        Host: {addr}\r\n\
-        Content-Type: application/json\r\n\
-        Content-Length: {}\r\n\
-        Connection: close\r\n\
-        \r\n\
-        {body}",
-        body.len()
-    );
-
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| format!("LAN TCP write failed: {e}"))?;
-
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .await
-        .map_err(|e| format!("LAN TCP read failed: {e}"))?;
-
-    if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
-        let status = response.lines().next().unwrap_or("empty response");
-        return Err(format!("LAN peer rejected sync: {status}"));
-    }
-
-    let start = response
-        .find("\r\n\r\n")
-        .ok_or("malformed LAN HTTP response")?;
-    serde_json::from_str::<Resp>(&response[start + 4..])
-        .map_err(|e| format!("invalid LAN JSON response: {e}"))
+        .map_err(|e| format!("LAN {e}"))
 }
 
 #[cfg(test)]
@@ -188,7 +172,7 @@ mod tests {
             std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 22)),
             &LanBeacon {
                 version: 1,
-                sender_tag: bob_tag,
+                sender_tag: bob_tag.clone(),
                 p2p_port: 42000,
                 blinded_circle_tags: vec![blinded_circle.clone(), "invalid-short".into()],
             },
@@ -202,5 +186,7 @@ mod tests {
             )]
         );
         assert!(cache.peers_for_tag("invalid-short").is_empty());
+        assert_eq!(cache.addr_for_sender(&bob_tag), Some(peers[0]));
+        assert_eq!(cache.addr_for_sender(&my_tag), None);
     }
 }

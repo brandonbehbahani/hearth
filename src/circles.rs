@@ -11,11 +11,13 @@ use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqliteExecutor, SqlitePool};
 use tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 
+use crate::attachments::{self, AttachmentManifest, PendingUpload, ATTACHMENT_PAYLOAD_TYPE};
 use crate::bridges::{BridgeShareAttestation, VouchedIntroduction};
 use crate::qr::safety_number_with_qr;
+use crate::transfer::SignedMessage;
 use crate::vault::Vault;
 use crate::{decode_hex_32, decode_hex_64, is_valid_onion_address, parse_verifying_key, push_len_prefixed};
 
@@ -38,7 +40,10 @@ const JOIN_RESP_SIG_DOMAIN: &[u8] = b"hearth-circle-join-resp-v1\0";
 const ENVELOPE_ID_DOMAIN: &[u8] = b"hearth-envelope-v1\0";
 const MLS_SIGNER_PUB_KEY_ID: &[u8] = b"hearth-local-mls-mldsa44-pk-v1";
 
-const PADDING_BUCKETS: [usize; 5] = [1024, 4096, 16384, 65536, 524_288];
+/// How many of a Circle's newest messages `list_messages` returns to the UI.
+const MESSAGE_LIST_LIMIT: i64 = 200;
+
+pub const PADDING_BUCKETS: [usize; 5] = [1024, 4096, 16384, 65536, 524_288];
 
 /// Derive a stable, transport-independent PeerId from an Ed25519 verifying key.
 pub fn derive_peer_id(ed25519_pk_bytes: &[u8; 32]) -> String {
@@ -176,6 +181,44 @@ pub async fn init_circle_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             auth_credential TEXT NOT NULL DEFAULT '',
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY(circle_id) REFERENCES circles(circle_id) ON DELETE CASCADE
+        );
+
+        -- One row per attachment manifest. AUTOINCREMENT, so an upload that was deleted midway
+        -- cannot write its remaining chunks into a newer row that reused its ID.
+        CREATE TABLE IF NOT EXISTS circle_attachments (
+            local_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            circle_id TEXT NOT NULL,
+            manifest_envelope_id TEXT,          -- NULL only while a local upload is in progress
+            attachment_id TEXT NOT NULL,        -- chosen by the sender; not unique, not a lookup key
+            author_peer_id TEXT NOT NULL,       -- MLS-authenticated sender; '' while uploading
+            meta_sealed BLOB NOT NULL,          -- manifest JSON, including file_key; empty while uploading
+            size INTEGER NOT NULL,
+            chunk_size INTEGER NOT NULL,
+            chunk_count INTEGER NOT NULL,
+            state TEXT NOT NULL,                -- attachments::TransferState
+            purpose TEXT NOT NULL,              -- attachments::Purpose
+            updated_at INTEGER NOT NULL,
+            UNIQUE (circle_id, manifest_envelope_id),
+            FOREIGN KEY(circle_id) REFERENCES circles(circle_id) ON DELETE CASCADE
+        );
+
+        -- The rows present are the resume state: a missing index is a missing chunk.
+        CREATE TABLE IF NOT EXISTS circle_attachment_chunks (
+            local_id INTEGER NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            data BLOB NOT NULL,                 -- encrypted chunk, sealed again at rest
+            PRIMARY KEY (local_id, chunk_index),
+            FOREIGN KEY(local_id) REFERENCES circle_attachments(local_id) ON DELETE CASCADE
+        );
+
+        -- Which neighbours want a file this node holds or fetches only for them (purpose 'relay')
+        CREATE TABLE IF NOT EXISTS circle_attachment_relay_wants (
+            local_id INTEGER NOT NULL,
+            peer_id TEXT NOT NULL,
+            hops_left INTEGER NOT NULL,         -- as received; one less is passed on
+            last_wanted_at INTEGER NOT NULL,
+            PRIMARY KEY (local_id, peer_id),
+            FOREIGN KEY(local_id) REFERENCES circle_attachments(local_id) ON DELETE CASCADE
         );
         "#,
     )
@@ -484,6 +527,13 @@ pub struct CircleMessageRecord {
     pub client_timestamp: String,
     pub epoch: i64,
     pub shareable: bool,
+    /// Typed payload the message arrived (or was sent) with. In-memory only: it is not stored
+    /// in `circle_messages` or serialized to the UI, so it is always `None` on rows read back
+    /// from the database. A feature that needs its payload later must persist it itself, as
+    /// attachments do. May hold secrets (an attachment's `file_key`), so do not log it.
+    #[serde(skip)]
+    #[sqlx(skip)]
+    pub payload: Option<Box<InnerPayload>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -546,14 +596,103 @@ impl CircleJoinResponse {
     }
 }
 
-/// Encrypted payload inside MLS ApplicationMessage.
+/// Optional typed extension of a Circle message: `{"type": "...", "body": ...}`.
+///
+/// It travels inside the MLS ciphertext, so the outer `CircleEnvelopeWire.kind` stays
+/// `"app_message"` and relays cannot tell which feature a message belongs to.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct InnerPayload {
+    #[serde(rename = "type")]
+    pub payload_type: String,
+    #[serde(default)]
+    pub body: serde_json::Value,
+}
+
+impl InnerPayload {
+    pub fn new<T: Serialize>(payload_type: &str, body: &T) -> Result<Self, String> {
+        if payload_type.is_empty() {
+            return Err("payload type cannot be empty".into());
+        }
+        Ok(Self {
+            payload_type: payload_type.to_string(),
+            body: serde_json::to_value(body).map_err(|e| format!("serialize payload: {e}"))?,
+        })
+    }
+
+    /// Decode the body as `T` if this payload is of type `expected_type`.
+    /// `Ok(None)` means a different type; `Err` means the right type with an invalid body.
+    pub fn body_as<T: serde::de::DeserializeOwned>(
+        &self,
+        expected_type: &str,
+    ) -> Result<Option<T>, String> {
+        if self.payload_type != expected_type {
+            return Ok(None);
+        }
+        T::deserialize(&self.body)
+            .map(Some)
+            .map_err(|e| format!("invalid {expected_type} payload: {e}"))
+    }
+}
+
+/// Encrypted payload inside MLS ApplicationMessage. Decode with [`CircleInnerMessage::decode`].
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct CircleInnerMessage {
     author_peer_id: String,
     author_name: String,
+    /// Always readable text: the whole message, or the fallback shown by nodes that do not
+    /// understand `payload`.
     content: String,
     client_timestamp: String,
     shareable: bool,
+    /// Omitted when absent, so plain text messages keep their original encoding.
+    /// Skipped by the derived `Deserialize`; `decode` fills it in.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    payload: Option<InnerPayload>,
+}
+
+impl CircleInnerMessage {
+    /// Decode in two steps so that no `payload` value can make the message itself fail.
+    ///
+    /// By the time this runs, MLS has already consumed the message key, so an error here loses
+    /// the message for good and leaves the envelope unrecorded, to be re-sent on every sync.
+    /// A malformed payload is therefore dropped, leaving `content` as the fallback.
+    fn decode(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct PayloadField {
+            payload: InnerPayload,
+        }
+
+        let mut inner: Self = serde_json::from_slice(bytes)?;
+        inner.payload = serde_json::from_slice::<PayloadField>(bytes)
+            .ok()
+            .map(|field| field.payload)
+            .filter(|payload| !payload.payload_type.is_empty());
+        Ok(inner)
+    }
+}
+
+impl CircleInnerMessage {
+    fn into_record(self, envelope_id: &str, circle_id: &str, epoch: u64) -> CircleMessageRecord {
+        CircleMessageRecord {
+            envelope_id: envelope_id.to_string(),
+            circle_id: circle_id.to_string(),
+            author_peer_id: self.author_peer_id,
+            author_name: self.author_name,
+            content: self.content,
+            client_timestamp: self.client_timestamp,
+            epoch: epoch as i64,
+            shareable: self.shareable,
+            payload: self.payload.map(Box::new),
+        }
+    }
+}
+
+/// A padded, MLS-encrypted inner message that is not stored yet.
+struct EncryptedInner {
+    epoch: u64,
+    parents: Vec<String>,
+    mls_bytes: Vec<u8>,
+    padded_bucket: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -847,6 +986,25 @@ impl CircleEngine {
 
     pub fn peer_id(&self) -> &str {
         &self.peer_id
+    }
+
+    /// Sign a transfer message with this node's identity key.
+    pub fn sign<T: SignedMessage>(&self, message: T) -> T {
+        message.sign(&self.ed25519_signing_key)
+    }
+
+    /// Identities of the members in the Circle's current MLS epoch, this node included. Unlike
+    /// `circle_members`, this reflects additions and evictions made by any member (M2). Empty if
+    /// this node was itself evicted.
+    pub fn current_members(&self, circle_id: &str) -> Result<Vec<PeerCredentialIdentity>, String> {
+        let group = self.load_group(circle_id)?;
+        if !group.is_active() {
+            return Ok(Vec::new());
+        }
+        Ok(group
+            .members()
+            .filter_map(|member| Self::extract_member_identity(&member.credential).ok())
+            .collect())
     }
 
     fn circle_capabilities() -> Capabilities {
@@ -1354,8 +1512,15 @@ impl CircleEngine {
         self.provider.persist()?;
 
         let cs_name = format!("{:?}", CIRCLE_CIPHERSUITE);
+        // Upsert, not INSERT OR REPLACE: on a re-join, REPLACE deletes the existing row first, and
+        // ON DELETE CASCADE then wipes the Circle's envelopes, messages, members, and invites.
         sqlx::query(
-            "INSERT OR REPLACE INTO circles (circle_id, name, trust_policy, ciphersuite, current_epoch) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO circles (circle_id, name, trust_policy, ciphersuite, current_epoch) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(circle_id) DO UPDATE SET
+                name = excluded.name,
+                trust_policy = excluded.trust_policy,
+                ciphersuite = excluded.ciphersuite,
+                current_epoch = excluded.current_epoch",
         )
         .bind(&resp.circle_id)
         .bind(&resp.circle_name)
@@ -1366,9 +1531,20 @@ impl CircleEngine {
         .await
         .map_err(|e| format!("db insert joined circle failed: {e}"))?;
 
+        // Keep our local `verified` flag on a re-join, but only while the signing key is the one
+        // that was verified: `resp.members` is not covered by the response signature.
         for m in &resp.members {
             sqlx::query(
-                "INSERT OR REPLACE INTO circle_members (circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO circle_members (circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(circle_id, peer_id) DO UPDATE SET
+                    verified = verified AND signing_public_key = excluded.signing_public_key,
+                    onion_address = excluded.onion_address,
+                    display_name = excluded.display_name,
+                    signing_public_key = excluded.signing_public_key,
+                    role = excluded.role,
+                    vouched_by = excluded.vouched_by,
+                    joined_epoch = excluded.joined_epoch,
+                    status = excluded.status",
             )
             .bind(&m.circle_id)
             .bind(&m.peer_id)
@@ -1403,25 +1579,114 @@ impl CircleEngine {
         content: &str,
         shareable: bool,
     ) -> Result<(CircleEnvelopeWire, CircleMessageRecord), String> {
+        self.send_message_with_payload(pool, circle_id, author_name, content, shareable, None)
+            .await
+    }
+
+    /// Like [`Self::send_message`], with an optional typed payload. `content` is still required:
+    /// it is what nodes that do not understand the payload will show.
+    async fn send_message_with_payload(
+        &mut self,
+        pool: &SqlitePool,
+        circle_id: &str,
+        author_name: &str,
+        content: &str,
+        shareable: bool,
+        payload: Option<InnerPayload>,
+    ) -> Result<(CircleEnvelopeWire, CircleMessageRecord), String> {
+        let (inner, encrypted) = self
+            .encrypt_message(pool, circle_id, author_name, content, shareable, payload)
+            .await?;
+        let mut tx = pool.begin().await.map_err(|e| format!("db error: {e}"))?;
+        let sent = self.store_sent_message(&mut tx, circle_id, inner, encrypted).await?;
+        tx.commit().await.map_err(|e| format!("db commit message failed: {e}"))?;
+        Ok(sent)
+    }
+
+    /// Announce a finished [`attachments::store_upload`] to its Circle, as a message carrying the
+    /// manifest. The message and the link to its chunks commit together. If this fails, the
+    /// upload is deleted: sending it again needs a new key.
+    ///
+    /// The message is never marked shareable, because a Bridge would forward only its fallback
+    /// text.
+    pub async fn send_attachment(
+        &mut self,
+        pool: &SqlitePool,
+        author_name: &str,
+        upload: PendingUpload,
+    ) -> Result<(CircleEnvelopeWire, CircleMessageRecord), String> {
+        let result = self.try_send_attachment(pool, author_name, &upload).await;
+        if result.is_err() {
+            attachments::discard_upload(pool, upload.local_id).await?;
+        }
+        result
+    }
+
+    async fn try_send_attachment(
+        &mut self,
+        pool: &SqlitePool,
+        author_name: &str,
+        upload: &PendingUpload,
+    ) -> Result<(CircleEnvelopeWire, CircleMessageRecord), String> {
+        let circle_id = &upload.circle_id;
+        let payload = InnerPayload::new(ATTACHMENT_PAYLOAD_TYPE, &upload.manifest)?;
+        let content = upload.manifest.fallback_text();
+        let (inner, encrypted) = self
+            .encrypt_message(pool, circle_id, author_name, &content, false, Some(payload))
+            .await?;
+
+        let mut tx = pool.begin().await.map_err(|e| format!("db error: {e}"))?;
+        let (env, record) = self.store_sent_message(&mut tx, circle_id, inner, encrypted).await?;
+        attachments::link_upload(
+            &mut *tx,
+            self.vault.as_deref(),
+            upload,
+            &record.envelope_id,
+            &self.peer_id,
+        )
+        .await?;
+        tx.commit().await.map_err(|e| format!("db commit attachment failed: {e}"))?;
+        Ok((env, record))
+    }
+
+    /// Build a message and encrypt it in the current epoch. Nothing is stored in `chat.db` yet.
+    async fn encrypt_message(
+        &mut self,
+        pool: &SqlitePool,
+        circle_id: &str,
+        author_name: &str,
+        content: &str,
+        shareable: bool,
+        payload: Option<InnerPayload>,
+    ) -> Result<(CircleInnerMessage, EncryptedInner), String> {
         let content = content.trim();
         if content.is_empty() {
             return Err("message content cannot be empty".into());
         }
-
-        let mut group = self.load_group(circle_id)?;
-        let epoch = group.epoch().as_u64();
-        let parents = self.current_tips(pool, circle_id).await;
-        let client_timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-
         let inner = CircleInnerMessage {
             author_peer_id: self.peer_id.clone(),
             author_name: author_name.trim().to_string(),
             content: content.to_string(),
-            client_timestamp: client_timestamp.clone(),
+            client_timestamp: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             shareable,
+            payload,
         };
         let inner_json = serde_json::to_vec(&inner).map_err(|e| e.to_string())?;
-        let (padded, bucket) = pad_to_bucket(&inner_json)?;
+        let encrypted = self.encrypt_inner(pool, circle_id, &inner_json).await?;
+        Ok((inner, encrypted))
+    }
+
+    /// Pad and encrypt an encoded inner message in the current epoch.
+    async fn encrypt_inner(
+        &mut self,
+        pool: &SqlitePool,
+        circle_id: &str,
+        inner_json: &[u8],
+    ) -> Result<EncryptedInner, String> {
+        let mut group = self.load_group(circle_id)?;
+        let epoch = group.epoch().as_u64();
+        let parents = self.current_tips(pool, circle_id).await;
+        let (padded, padded_bucket) = pad_to_bucket(inner_json)?;
 
         let mls_out = group
             .create_message(&self.provider, &self.mls_signer, &padded)
@@ -1432,22 +1697,39 @@ impl CircleEngine {
         let mls_bytes = mls_out
             .tls_serialize_detached()
             .map_err(|e| format!("MLS message serialization failed: {e:?}"))?;
+        Ok(EncryptedInner { epoch, parents, mls_bytes, padded_bucket })
+    }
 
+    /// Store our own message: its envelope, and the text we cannot decrypt from it later.
+    async fn store_sent_message(
+        &self,
+        conn: &mut SqliteConnection,
+        circle_id: &str,
+        inner: CircleInnerMessage,
+        encrypted: EncryptedInner,
+    ) -> Result<(CircleEnvelopeWire, CircleMessageRecord), String> {
+        let EncryptedInner { epoch, parents, mls_bytes, padded_bucket } = encrypted;
         let env = self
-            .store_envelope(pool, circle_id, epoch, "app_message", parents, &mls_bytes, bucket)
+            .store_envelope(
+                &mut *conn,
+                circle_id,
+                epoch,
+                "app_message",
+                parents,
+                &mls_bytes,
+                padded_bucket,
+            )
             .await?;
+        let record = inner.into_record(&env.envelope_id, circle_id, epoch);
+        self.store_message(&mut *conn, &record).await?;
+        Ok((env, record))
+    }
 
-        let record = CircleMessageRecord {
-            envelope_id: env.envelope_id.clone(),
-            circle_id: circle_id.to_string(),
-            author_peer_id: self.peer_id.clone(),
-            author_name: inner.author_name,
-            content: inner.content,
-            client_timestamp,
-            epoch: epoch as i64,
-            shareable,
-        };
-
+    async fn store_message(
+        &self,
+        db: impl SqliteExecutor<'_>,
+        record: &CircleMessageRecord,
+    ) -> Result<(), String> {
         let sealed_content = self.seal_message_for_db(&record.content, &record.envelope_id)?;
         sqlx::query(
             "INSERT OR IGNORE INTO circle_messages (envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1460,11 +1742,10 @@ impl CircleEngine {
         .bind(&record.client_timestamp)
         .bind(record.epoch)
         .bind(record.shareable)
-        .execute(pool)
+        .execute(db)
         .await
         .map_err(|e| format!("db insert circle message failed: {e}"))?;
-
-        Ok((env, record))
+        Ok(())
     }
 
     /// Evict a member from a Circle via MLS `remove_members`, advancing the epoch
@@ -1604,7 +1885,7 @@ impl CircleEngine {
                 self.provider.persist()?;
                 let raw = app_msg.into_bytes();
                 let unpadded = unpad_from_bucket(&raw)?;
-                let inner: CircleInnerMessage = serde_json::from_slice(unpadded)
+                let inner = CircleInnerMessage::decode(unpadded)
                     .map_err(|_| "invalid inner CircleMessage JSON")?;
 
                 // Cryptographically bind inner author_peer_id to the authenticated MLS leaf sender
@@ -1612,8 +1893,19 @@ impl CircleEngine {
                     return Err("inner author_peer_id does not match authenticated MLS sender".into());
                 }
 
+                // An invalid manifest costs only the attachment; the message keeps its fallback text
+                let manifest = inner.payload.as_ref().and_then(|payload| {
+                    AttachmentManifest::from_payload(payload).unwrap_or_else(|e| {
+                        tracing::warn!("ignoring attachment in {}: {e}", env.envelope_id);
+                        None
+                    })
+                });
+
+                // One transaction: MLS cannot decrypt this envelope again, so a manifest that is
+                // not stored along with it is lost.
+                let mut tx = pool.begin().await.map_err(|e| format!("db error: {e}"))?;
                 self.store_envelope(
-                    pool,
+                    &mut *tx,
                     &env.circle_id,
                     msg_epoch,
                     "app_message",
@@ -1622,33 +1914,20 @@ impl CircleEngine {
                     env.padded_bucket,
                 )
                 .await?;
-
-                let record = CircleMessageRecord {
-                    envelope_id: env.envelope_id.clone(),
-                    circle_id: env.circle_id.clone(),
-                    author_peer_id: inner.author_peer_id,
-                    author_name: inner.author_name,
-                    content: inner.content,
-                    client_timestamp: inner.client_timestamp,
-                    epoch: msg_epoch as i64,
-                    shareable: inner.shareable,
-                };
-
-                let sealed_content = self.seal_message_for_db(&record.content, &record.envelope_id)?;
-                sqlx::query(
-                    "INSERT OR IGNORE INTO circle_messages (envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(&record.envelope_id)
-                .bind(&record.circle_id)
-                .bind(&record.author_peer_id)
-                .bind(&record.author_name)
-                .bind(&sealed_content)
-                .bind(&record.client_timestamp)
-                .bind(record.epoch)
-                .bind(record.shareable)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("db insert circle message failed: {e}"))?;
+                let record = inner.into_record(&env.envelope_id, &env.circle_id, msg_epoch);
+                self.store_message(&mut *tx, &record).await?;
+                if let Some(manifest) = manifest {
+                    attachments::store_received_manifest(
+                        &mut *tx,
+                        self.vault.as_deref(),
+                        &record.circle_id,
+                        &record.envelope_id,
+                        &record.author_peer_id,
+                        &manifest,
+                    )
+                    .await?;
+                }
+                tx.commit().await.map_err(|e| format!("db commit message failed: {e}"))?;
 
                 Ok(ProcessedEnvelopeOutcome::MessageStored(record))
             }
@@ -1676,7 +1955,7 @@ impl CircleEngine {
 
     async fn store_envelope(
         &self,
-        pool: &SqlitePool,
+        db: impl SqliteExecutor<'_>,
         circle_id: &str,
         epoch: u64,
         kind: &str,
@@ -1697,7 +1976,7 @@ impl CircleEngine {
         .bind(&parents_json)
         .bind(mls_bytes)
         .bind(padded_bucket as i64)
-        .execute(pool)
+        .execute(db)
         .await
         .map_err(|e| format!("db insert envelope failed: {e}"))?;
 
@@ -1734,18 +2013,21 @@ impl CircleEngine {
         .map_err(|e| format!("db list members failed: {e}"))
     }
 
+    /// The newest `MESSAGE_LIST_LIMIT` messages this node stored for the Circle, oldest first.
     pub async fn list_messages(
         &self,
         pool: &SqlitePool,
         circle_id: &str,
     ) -> Result<Vec<CircleMessageRecord>, String> {
         let mut rows: Vec<CircleMessageRecord> = sqlx::query_as(
-            "SELECT envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable FROM circle_messages WHERE circle_id = ? ORDER BY rowid ASC LIMIT 200",
+            "SELECT envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable FROM circle_messages WHERE circle_id = ? ORDER BY rowid DESC LIMIT ?",
         )
         .bind(circle_id)
+        .bind(MESSAGE_LIST_LIMIT)
         .fetch_all(pool)
         .await
         .map_err(|e| format!("db list circle messages failed: {e}"))?;
+        rows.reverse();
 
         for row in &mut rows {
             row.content = self.open_message_from_db(&row.content, &row.envelope_id)?;
@@ -1793,6 +2075,8 @@ pub fn default_mls_store_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attachments::tests::{info, invalid_manifest_bodies, sample_file, sample_manifest};
+    use crate::attachments::{AttachmentLimits, Purpose, TransferState, UploadInfo};
     use sqlx::sqlite::SqlitePoolOptions;
 
     const ALICE_ONION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad.onion";
@@ -2030,6 +2314,487 @@ mod tests {
             &raw_ct,
         );
         assert!(bob.process_envelope(&bob_db, &cross_circle_env).await.is_err());
+    }
+
+    struct TwoNodes {
+        alice: CircleEngine,
+        alice_db: SqlitePool,
+        bob: CircleEngine,
+        bob_db: SqlitePool,
+        circle_id: String,
+    }
+
+    /// Alice creates a Circle and Bob joins it.
+    async fn alice_and_bob() -> TwoNodes {
+        let alice_db = mem_pool().await;
+        let bob_db = mem_pool().await;
+        let mut alice = make_engine(ALICE_ONION, 21);
+        let mut bob = make_engine(BOB_ONION, 22);
+        let circle = alice.create_circle(&alice_db, "Payloads", "Alice").await.unwrap();
+        let (invite, _) = alice
+            .create_invite(&alice_db, &circle.circle_id, 3600, None)
+            .await
+            .unwrap();
+        let req = bob.build_join_request(&invite, "Bob").unwrap();
+        let resp = alice.accept_join_request(&alice_db, &req).await.unwrap();
+        bob.complete_join(&bob_db, &invite, &resp).await.unwrap();
+        TwoNodes { alice, alice_db, bob, bob_db, circle_id: circle.circle_id }
+    }
+
+    /// Bob loses `mls_store.json` but keeps his identity and `chat.db`, so Alice evicts and
+    /// re-invites him. (With the old MLS state still present, OpenMLS refuses the Welcome with
+    /// `GroupAlreadyExists` before any SQL runs.) `edit` can alter the unsigned member list.
+    async fn rejoin_bob(nodes: &mut TwoNodes, edit: impl FnOnce(&mut CircleJoinResponse)) {
+        let TwoNodes { alice, alice_db, bob, bob_db, circle_id } = nodes;
+        *bob = make_engine(BOB_ONION, 22);
+        alice.remove_member(alice_db, circle_id, bob.peer_id()).await.unwrap();
+        let (invite, _) = alice.create_invite(alice_db, circle_id, 3600, None).await.unwrap();
+        let req = bob.build_join_request(&invite, "Bob").unwrap();
+        let mut resp = alice.accept_join_request(alice_db, &req).await.unwrap();
+        edit(&mut resp);
+        let joined = bob.complete_join(bob_db, &invite, &resp).await.unwrap();
+        assert_eq!(joined.current_epoch, 3);
+    }
+
+    async fn is_verified(pool: &SqlitePool, circle_id: &str, peer_id: &str) -> bool {
+        let members = CircleEngine::list_members(pool, circle_id).await.unwrap();
+        members.iter().find(|m| m.peer_id == peer_id).unwrap().verified
+    }
+
+    #[tokio::test]
+    async fn rejoining_a_circle_keeps_history_and_verified_members() {
+        async fn snapshot(n: &TwoNodes) -> (String, Vec<CircleMessageRecord>, i64, i64, String) {
+            let envelopes = CircleEngine::list_envelopes(&n.bob_db, &n.circle_id).await.unwrap();
+            let count = |sql: &'static str| {
+                sqlx::query_scalar::<_, i64>(sql).bind(&n.circle_id).fetch_one(&n.bob_db)
+            };
+            (
+                serde_json::to_string(&envelopes).unwrap(),
+                n.bob.list_messages(&n.bob_db, &n.circle_id).await.unwrap(),
+                count("SELECT COUNT(*) FROM circle_invites WHERE circle_id = ?").await.unwrap(),
+                count("SELECT COUNT(*) FROM lanterns WHERE circle_id = ?").await.unwrap(),
+                sqlx::query_scalar("SELECT created_at FROM circles WHERE circle_id = ?")
+                    .bind(&n.circle_id)
+                    .fetch_one(&n.bob_db)
+                    .await
+                    .unwrap(),
+            )
+        }
+
+        let mut nodes = alice_and_bob().await;
+        let id = nodes.circle_id.clone();
+        for text in ["one", "two"] {
+            let (env, _) = nodes
+                .alice
+                .send_message(&nodes.alice_db, &id, "Alice", text, false)
+                .await
+                .unwrap();
+            nodes.bob.process_envelope(&nodes.bob_db, &env).await.unwrap();
+        }
+        nodes.bob.send_message(&nodes.bob_db, &id, "Bob", "three", false).await.unwrap();
+        nodes.bob.create_invite(&nodes.bob_db, &id, 3600, None).await.unwrap();
+        sqlx::query("INSERT INTO lanterns (lantern_id, circle_id, onion_address) VALUES ('l', ?, 'x')")
+            .bind(&id)
+            .execute(&nodes.bob_db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE circles SET created_at = '2020-01-01 00:00:00'")
+            .execute(&nodes.bob_db)
+            .await
+            .unwrap();
+        let alice_id = nodes.alice.peer_id().to_string();
+        CircleEngine::set_member_verified(&nodes.bob_db, &id, &alice_id, true).await.unwrap();
+
+        let before = snapshot(&nodes).await;
+        let texts: Vec<_> = before.1.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, ["one", "two", "three"]);
+        assert_eq!((before.2, before.3), (1, 1));
+
+        rejoin_bob(&mut nodes, |_| {}).await;
+
+        assert_eq!(snapshot(&nodes).await, before);
+        assert!(is_verified(&nodes.bob_db, &id, &alice_id).await);
+
+        // The re-joined node still works at the new epoch
+        let (env, _) = nodes
+            .alice
+            .send_message(&nodes.alice_db, &id, "Alice", "four", false)
+            .await
+            .unwrap();
+        nodes.bob.process_envelope(&nodes.bob_db, &env).await.unwrap();
+        assert_eq!(nodes.bob.list_messages(&nodes.bob_db, &id).await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn rejoining_clears_verified_when_a_members_key_changed() {
+        let mut nodes = alice_and_bob().await;
+        let id = nodes.circle_id.clone();
+        let alice_id = nodes.alice.peer_id().to_string();
+        CircleEngine::set_member_verified(&nodes.bob_db, &id, &alice_id, true).await.unwrap();
+
+        rejoin_bob(&mut nodes, |resp| {
+            let alice = resp.members.iter_mut().find(|m| m.peer_id == alice_id).unwrap();
+            alice.signing_public_key = "00".repeat(32);
+        })
+        .await;
+
+        assert!(!is_verified(&nodes.bob_db, &id, &alice_id).await);
+    }
+
+    /// Inner message JSON as another (older, newer, or buggy) node might encode it.
+    /// `payload` is raw JSON text, so tests can send values our own types cannot produce.
+    fn raw_inner_json(author_peer_id: &str, content: &str, payload: Option<&str>) -> String {
+        let payload = payload.map(|p| format!(r#","payload":{p}"#)).unwrap_or_default();
+        format!(
+            r#"{{"author_peer_id":"{author_peer_id}","author_name":"Alice","content":"{content}","client_timestamp":"2026-01-01 00:00:00","shareable":false{payload}}}"#
+        )
+    }
+
+    async fn encrypt_raw(
+        sender: &mut CircleEngine,
+        db: &SqlitePool,
+        circle_id: &str,
+        json: &str,
+    ) -> CircleEnvelopeWire {
+        let e = sender.encrypt_inner(db, circle_id, json.as_bytes()).await.unwrap();
+        sender
+            .store_envelope(db, circle_id, e.epoch, "app_message", e.parents, &e.mls_bytes, e.padded_bucket)
+            .await
+            .unwrap()
+    }
+
+    /// Send raw inner JSON from Alice to Bob, check that Bob records both the envelope and its
+    /// text exactly once, and return the payload Bob decoded.
+    async fn deliver_raw(nodes: &mut TwoNodes, payload: Option<&str>) -> Option<InnerPayload> {
+        let TwoNodes { alice, alice_db, bob, bob_db, circle_id } = nodes;
+        let json = raw_inner_json(alice.peer_id(), "fallback text", payload);
+        let env = encrypt_raw(alice, alice_db, circle_id, &json).await;
+        assert_eq!(env.kind, "app_message");
+
+        let decoded = match bob.process_envelope(bob_db, &env).await.unwrap() {
+            ProcessedEnvelopeOutcome::MessageStored(rec) => {
+                assert_eq!(rec.content, "fallback text");
+                rec.payload
+            }
+            other => panic!("unexpected outcome for {payload:?}: {other:?}"),
+        };
+
+        let envelopes = CircleEngine::list_envelopes(bob_db, circle_id).await.unwrap();
+        assert!(envelopes.iter().any(|e| e.envelope_id == env.envelope_id));
+        let messages = bob.list_messages(bob_db, circle_id).await.unwrap();
+        let stored: Vec<_> = messages.iter().filter(|m| m.envelope_id == env.envelope_id).collect();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].content, "fallback text");
+
+        // Recorded as known, so a re-send on the next sync is a no-op
+        assert_eq!(
+            bob.process_envelope(bob_db, &env).await.unwrap(),
+            ProcessedEnvelopeOutcome::DuplicateSkipped
+        );
+        decoded.map(|p| *p)
+    }
+
+    #[test]
+    fn plain_text_inner_message_encoding_is_unchanged_by_payload_field() {
+        let old_format = raw_inner_json("peer", "hello", None);
+        let inner = CircleInnerMessage::decode(old_format.as_bytes()).unwrap();
+        assert_eq!(inner.content, "hello");
+        assert_eq!(inner.payload, None);
+        assert_eq!(serde_json::to_string(&inner).unwrap(), old_format);
+    }
+
+    #[tokio::test]
+    async fn old_format_message_without_payload_is_stored() {
+        assert_eq!(deliver_raw(&mut alice_and_bob().await, None).await, None);
+    }
+
+    #[tokio::test]
+    async fn unknown_payload_type_falls_back_to_content_and_is_stored() {
+        let json = r#"{"type":"from-the-future/v9","body":{"x":[1,2]},"extra":1}"#;
+        let payload = deliver_raw(&mut alice_and_bob().await, Some(json)).await.unwrap();
+        assert_eq!(payload.payload_type, "from-the-future/v9");
+        assert_eq!(payload.body_as::<Vec<u8>>("some-known-type"), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn malformed_payload_falls_back_to_content_and_is_stored() {
+        let mut nodes = alice_and_bob().await;
+        let too_deep = format!("{}{}", "[".repeat(400), "]".repeat(400));
+        for payload in [
+            "null",
+            r#""just a string""#,
+            "42",
+            "[]",
+            "{}",
+            r#"{"body":{"no":"type"}}"#,
+            r#"{"type":7}"#,
+            r#"{"type":""}"#,
+            r#"{"type":"t","body":1e999}"#,
+            r#"{"type":"a"},"payload":{"type":"b"}"#, // duplicate key
+            &too_deep,
+        ] {
+            assert_eq!(deliver_raw(&mut nodes, Some(payload)).await, None, "payload: {payload}");
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_payload_round_trips_between_two_engines() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Demo {
+            title: String,
+            count: u32,
+        }
+        let demo = Demo { title: "hi".into(), count: 3 };
+        let payload = InnerPayload::new("test/demo", &demo).unwrap();
+
+        let TwoNodes { mut alice, alice_db, mut bob, bob_db, circle_id } = alice_and_bob().await;
+        let (env, sent) = alice
+            .send_message_with_payload(
+                &alice_db,
+                &circle_id,
+                "Alice",
+                "demo fallback",
+                false,
+                Some(payload.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(env.kind, "app_message");
+        assert_eq!(sent.payload.as_deref(), Some(&payload));
+
+        let ProcessedEnvelopeOutcome::MessageStored(received) =
+            bob.process_envelope(&bob_db, &env).await.unwrap()
+        else {
+            panic!("payload message was not stored");
+        };
+        assert_eq!(received.content, "demo fallback");
+        let received_payload = received.payload.as_ref().unwrap();
+        assert_eq!(received_payload.body_as::<Demo>("test/demo"), Ok(Some(demo)));
+        assert!(received_payload.body_as::<Vec<u8>>("test/demo").is_err());
+
+        // P1 does not expose the payload to the UI
+        assert!(!serde_json::to_string(&received).unwrap().contains("payload"));
+    }
+
+    async fn attachment_count(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM circle_attachments").fetch_one(pool).await.unwrap()
+    }
+
+    /// Axum handlers need `Send` futures; fails to compile if an upload could not run in one.
+    fn require_send<F: std::future::Future + Send>(future: F) -> F {
+        future
+    }
+
+    /// Store and send a file, as the upload route does.
+    async fn send_file(
+        sender: &mut CircleEngine,
+        db: &SqlitePool,
+        circle_id: &str,
+        info: UploadInfo<'_>,
+        data: &[u8],
+    ) -> (CircleEnvelopeWire, CircleMessageRecord) {
+        let vault = sender.vault.clone();
+        let limits = AttachmentLimits::default();
+        let upload =
+            require_send(attachments::store_upload(db, vault.as_deref(), circle_id, info, data, &limits))
+                .await
+                .unwrap();
+        require_send(sender.send_attachment(db, "Alice", upload)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn attachment_manifest_is_stored_by_sender_and_receiver() {
+        let TwoNodes { mut alice, alice_db, mut bob, bob_db, circle_id } = alice_and_bob().await;
+        let data = sample_file(600 * 1024);
+        let info = UploadInfo { name: "dir/tour.mp4", mime: "video/mp4", caption: " Our garden " };
+        let (env, sent) = send_file(&mut alice, &alice_db, &circle_id, info, &data).await;
+        assert_eq!(env.kind, "app_message");
+        assert_eq!(sent.content, "📎 tour.mp4 (600.0 KB). Update Hearth to open this attachment.");
+        assert!(!sent.shareable);
+
+        let ProcessedEnvelopeOutcome::MessageStored(received) =
+            bob.process_envelope(&bob_db, &env).await.unwrap()
+        else {
+            panic!("attachment message was not stored");
+        };
+        assert_eq!(received.content, sent.content);
+
+        let id = &env.envelope_id;
+        let theirs = attachments::get_attachment(&bob_db, None, &circle_id, id).await.unwrap().unwrap();
+        let ours = attachments::get_attachment(&alice_db, None, &circle_id, id).await.unwrap().unwrap();
+        assert_eq!(ours.manifest, theirs.manifest);
+        assert_eq!(&theirs.manifest_envelope_id, id);
+        assert_eq!(theirs.manifest.caption.as_deref(), Some("Our garden"));
+        assert_eq!((ours.state, ours.purpose), (TransferState::Ready, Purpose::Own));
+        assert_eq!((theirs.state, theirs.purpose), (TransferState::Remote, Purpose::None));
+        assert_eq!(ours.author_peer_id, alice.peer_id());
+        assert_eq!(theirs.author_peer_id, alice.peer_id());
+
+        // The manifest Bob stored is enough to check and decrypt the chunks
+        attachments::reserve_download(&bob_db, &theirs, &AttachmentLimits::default()).await.unwrap();
+        for i in attachments::missing_chunks(&bob_db, &theirs).await.unwrap() {
+            let chunk = attachments::read_chunk(&alice_db, None, &ours, i).await.unwrap().unwrap();
+            attachments::store_received_chunk(&bob_db, None, &theirs, i, &chunk).await.unwrap();
+        }
+        attachments::verify_file(&bob_db, None, &theirs).await.unwrap();
+        let mut copy = attachments::read_plain_chunk(&bob_db, None, &theirs, 0).await.unwrap();
+        copy.extend(attachments::read_plain_chunk(&bob_db, None, &theirs, 1).await.unwrap());
+        assert!(copy == data);
+
+        // Receiving the envelope again changes nothing
+        assert_eq!(
+            bob.process_envelope(&bob_db, &env).await.unwrap(),
+            ProcessedEnvelopeOutcome::DuplicateSkipped
+        );
+        assert_eq!(attachment_count(&bob_db).await, 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_attachment_manifest_stores_the_message_but_no_attachment() {
+        let mut nodes = alice_and_bob().await;
+        for body in invalid_manifest_bodies() {
+            let payload = format!(r#"{{"type":"attachment/v1","body":{body}}}"#);
+            // Checks that the message and its fallback text are stored
+            deliver_raw(&mut nodes, Some(&payload)).await;
+            assert_eq!(attachment_count(&nodes.bob_db).await, 0, "stored {body}");
+        }
+
+        // Two messages reusing one attachment_id each get their own row
+        let good = serde_json::to_string(&sample_manifest()).unwrap();
+        let payload = format!(r#"{{"type":"attachment/v1","body":{good}}}"#);
+        deliver_raw(&mut nodes, Some(&payload)).await;
+        deliver_raw(&mut nodes, Some(&payload)).await;
+        assert_eq!(attachment_count(&nodes.bob_db).await, 2);
+    }
+
+    #[tokio::test]
+    async fn attachment_claiming_another_author_is_rejected() {
+        let TwoNodes { mut alice, alice_db, mut bob, bob_db, circle_id } = alice_and_bob().await;
+        let good = serde_json::to_string(&sample_manifest()).unwrap();
+        let payload = format!(r#"{{"type":"attachment/v1","body":{good}}}"#);
+        let json = raw_inner_json(bob.peer_id(), "forged", Some(&payload));
+        let env = encrypt_raw(&mut alice, &alice_db, &circle_id, &json).await;
+        assert!(bob.process_envelope(&bob_db, &env).await.is_err());
+        assert_eq!(attachment_count(&bob_db).await, 0);
+    }
+
+    #[tokio::test]
+    async fn attachment_that_cannot_be_sent_leaves_no_rows() {
+        let TwoNodes { mut alice, alice_db, circle_id, .. } = alice_and_bob().await;
+        let envelopes = CircleEngine::list_envelopes(&alice_db, &circle_id).await.unwrap().len();
+        let limits = AttachmentLimits::default();
+        let upload =
+            attachments::store_upload(&alice_db, None, &circle_id, info("a"), &b"data"[..], &limits)
+                .await
+                .unwrap();
+        // Lose a chunk, so that linking fails after the message was written in the transaction
+        sqlx::query("DELETE FROM circle_attachment_chunks").execute(&alice_db).await.unwrap();
+        assert!(alice.send_attachment(&alice_db, "Alice", upload).await.is_err());
+
+        assert_eq!(attachment_count(&alice_db).await, 0);
+        assert!(alice.list_messages(&alice_db, &circle_id).await.unwrap().is_empty());
+        let after = CircleEngine::list_envelopes(&alice_db, &circle_id).await.unwrap().len();
+        assert_eq!(after, envelopes);
+    }
+
+    #[tokio::test]
+    async fn attachments_are_sealed_at_rest_and_survive_reopening_the_database() {
+        fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+            haystack.windows(needle.len()).any(|w| w == needle)
+        }
+        async fn open_db(path: &Path) -> SqlitePool {
+            let url = format!("sqlite://{}?mode=rwc", path.display());
+            let pool = SqlitePoolOptions::new().connect(&url).await.unwrap();
+            init_circle_tables(&pool).await.unwrap();
+            pool
+        }
+
+        let data = sample_file(600 * 1024);
+        for passphrase in [Some("strong-vault-passphrase"), None] {
+            let path = std::env::temp_dir().join(format!("hearth-test-{:032x}.db", rand::random::<u128>()));
+            let db = open_db(&path).await;
+            let vault = Arc::new(crate::vault::test_vault(passphrase));
+            let mut alice = CircleEngine::new(
+                ALICE_ONION.to_string(),
+                SigningKey::from_bytes(&[9; 32]),
+                None,
+                Some(vault.clone()),
+            )
+            .unwrap();
+            let circle_id = alice.create_circle(&db, "Files", "Alice").await.unwrap().circle_id;
+            let (env, _) =
+                send_file(&mut alice, &db, &circle_id, info("secret-name.mp4"), &data).await;
+            let id = &env.envelope_id;
+            let att = attachments::get_attachment(&db, Some(&vault), &circle_id, id)
+                .await
+                .unwrap()
+                .unwrap();
+            let encrypted =
+                attachments::read_chunk(&db, Some(&vault), &att, 0).await.unwrap().unwrap();
+            db.close().await;
+
+            let raw = std::fs::read(&path).unwrap();
+            let key = BASE64_STANDARD.decode(&att.manifest.file_key).unwrap();
+            assert!(!contains(&raw, &data[..64]), "plaintext chunk in chat.db");
+            assert!(!contains(&raw, &key), "raw file_key in chat.db");
+            // Without a passphrase these are readable, as documented. That also shows that the
+            // search finds them when they are there.
+            let readable = passphrase.is_none();
+            assert_eq!(contains(&raw, att.manifest.file_key.as_bytes()), readable);
+            assert_eq!(contains(&raw, b"secret-name"), readable);
+            assert_eq!(contains(&raw, &encrypted[..64]), readable);
+
+            // A new process with the same passphrase reads everything back
+            let db = open_db(&path).await;
+            let vault = crate::vault::test_vault(passphrase);
+            let again = attachments::get_attachment(&db, Some(&vault), &circle_id, id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(again.manifest, att.manifest);
+            attachments::verify_file(&db, Some(&vault), &again).await.unwrap();
+            db.close().await;
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn list_messages_returns_the_newest_messages_in_ascending_order() {
+        let db = mem_pool().await;
+        let vault = Arc::new(crate::vault::test_vault(Some("strong-vault-passphrase")));
+        let mut alice = CircleEngine::new(
+            ALICE_ONION.to_string(),
+            SigningKey::from_bytes(&[8; 32]),
+            None,
+            Some(vault),
+        )
+        .unwrap();
+        let busy = alice.create_circle(&db, "Busy", "Alice").await.unwrap().circle_id;
+        let quiet = alice.create_circle(&db, "Quiet", "Alice").await.unwrap().circle_id;
+
+        let limit = MESSAGE_LIST_LIMIT as usize;
+        let mut sent = Vec::new();
+        for i in 0..limit + 5 {
+            let text = format!("message {i}");
+            alice.send_message(&db, &busy, "Alice", &text, false).await.unwrap();
+            sent.push(text);
+            if i % 50 == 0 {
+                alice.send_message(&db, &quiet, "Alice", "elsewhere", false).await.unwrap();
+            }
+
+            // At the limit everything is listed; one past it, only the oldest drops out
+            if i + 1 == limit || i == limit {
+                let listed = alice.list_messages(&db, &busy).await.unwrap();
+                assert_eq!(listed.len(), limit);
+                assert_eq!(listed[0].content, sent[i + 1 - limit]);
+                assert_eq!(listed[limit - 1].content, sent[i]);
+            }
+        }
+
+        let listed = alice.list_messages(&db, &busy).await.unwrap();
+        let texts: Vec<_> = listed.into_iter().map(|m| m.content).collect();
+        assert_eq!(texts, sent[5..]);
+        assert_eq!(alice.list_messages(&db, &quiet).await.unwrap().len(), 5);
     }
 
     #[tokio::test]

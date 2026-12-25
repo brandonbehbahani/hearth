@@ -1,9 +1,14 @@
+mod attachments;
 mod bridges;
 mod circles;
 mod lan;
 mod lantern;
+mod media;
+mod peer_http;
 mod qr;
 mod tor_auth;
+mod transfer;
+mod upload;
 mod vault;
 
 use std::{
@@ -53,6 +58,7 @@ fn sync_interval_secs() -> u64 {
 
 async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     circles::init_circle_tables(pool).await?;
+    attachments::delete_unfinished_uploads(pool).await?;
     tor_auth::init_tor_auth_table(pool).await?;
     lantern::init_lantern_relay_tables(pool).await?;
     Ok(())
@@ -62,10 +68,10 @@ async fn security_headers(req: Request, next: Next) -> Response {
     let is_asset = req.uri().path().starts_with("/assets/");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
+    // Attachment content sets a stricter policy of its own
+    headers.entry(header::CONTENT_SECURITY_POLICY).or_insert(
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
         ),
     );
     headers.insert(
@@ -421,6 +427,27 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // --- Attachment Transfer Worker (separate task and Tor circuits, so text sync never waits) ---
+    let transfers = transfer::Transfers::new(
+        app_state.pool.clone(),
+        Some(vault.clone()),
+        app_state.circle_engine.clone(),
+        transfer::TransferConfig::from_env(std::time::Duration::from_secs(interval_secs)),
+    );
+    transfers.spawn_worker(Arc::new(peer_http::NetTransport::new(
+        &app_state.tor_client,
+        lan_enabled.then(|| lan_cache.clone()),
+    )));
+
+    // Isolated P2P Protocol Router (Tor-facing / optional LAN-facing ONLY)
+    let p2p_app = p2p_router(
+        P2pState {
+            pool: app_state.pool.clone(),
+            circle_engine: app_state.circle_engine.clone(),
+        },
+        transfers,
+    );
+
     // Local-only Web UI Router (127.0.0.1:3000) — NEVER exposed to Tor or LAN
     let ui_app = Router::new()
         .route("/", get(index))
@@ -450,16 +477,14 @@ async fn main() -> anyhow::Result<()> {
             "/bridges/verify-introduction",
             post(verify_vouched_intro_handler),
         )
+        .merge(upload::router(upload::UploadState {
+            pool: app_state.pool.clone(),
+            vault: Some(vault),
+            circle_engine: app_state.circle_engine.clone(),
+            limits: attachments::AttachmentLimits::default(),
+        }))
         .nest_service("/assets", ServeDir::new("assets").precompressed_gzip())
         .layer(middleware::from_fn(security_headers))
-        .with_state(app_state.clone());
-
-    // Isolated P2P Protocol Router (Tor-facing / optional LAN-facing ONLY)
-    let p2p_app = Router::new()
-        .route("/api/v1/circle/join", post(p2p_circle_join))
-        .route("/api/v1/circle/envelope", post(p2p_circle_envelope))
-        .route("/api/v1/circle/sync", post(p2p_circle_sync))
-        .layer(DefaultBodyLimit::max(MAX_P2P_BODY_BYTES))
         .with_state(app_state);
 
     let ui_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
@@ -490,6 +515,23 @@ async fn main() -> anyhow::Result<()> {
     )?;
 
     Ok(())
+}
+
+/// All that the Tor-facing handlers can reach.
+#[derive(Clone)]
+struct P2pState {
+    pool: SqlitePool,
+    circle_engine: Arc<tokio::sync::Mutex<circles::CircleEngine>>,
+}
+
+fn p2p_router(state: P2pState, transfers: transfer::Transfers) -> Router {
+    Router::new()
+        .route("/api/v1/circle/join", post(p2p_circle_join))
+        .route("/api/v1/circle/envelope", post(p2p_circle_envelope))
+        .route("/api/v1/circle/sync", post(p2p_circle_sync))
+        .merge(transfer::router(transfers))
+        .layer(DefaultBodyLimit::max(MAX_P2P_BODY_BYTES))
+        .with_state(state)
 }
 
 async fn shutdown_signal() {
@@ -701,52 +743,21 @@ struct VerifyIntroInput {
     intro_uri: String,
 }
 
+/// POST JSON to an onion service. Fails on any status but 200, and after
+/// [`peer_http::JSON_REQUEST_TIMEOUT`]. Do not hold the `circle_engine` lock across this.
 async fn tor_post_json<Req: Serialize, Resp: serde::de::DeserializeOwned>(
     tor_client: &TorClient<PreferredRuntime>,
     peer_onion: &str,
     path: &str,
     payload: &Req,
 ) -> Result<Resp, String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
-    let mut stream = tor_client
-        .connect((peer_onion.to_string(), 80))
-        .await
-        .map_err(|e| format!("Tor connect failed: {e}"))?;
-
-    let request = format!(
-        "POST {path} HTTP/1.1\r\n\
-        Host: {peer_onion}\r\n\
-        Content-Type: application/json\r\n\
-        Content-Length: {}\r\n\
-        Connection: close\r\n\
-        \r\n\
-        {body}",
-        body.len()
-    );
-
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| format!("Tor write failed: {e}"))?;
-
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .await
-        .map_err(|e| format!("Tor read failed: {e}"))?;
-
-    if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
-        let status_line = response.lines().next().unwrap_or("empty response");
-        return Err(format!("peer rejected request: {status_line}"));
-    }
-
-    let json_start = response
-        .find("\r\n\r\n")
-        .ok_or("malformed HTTP response from peer")?;
-    serde_json::from_str::<Resp>(&response[json_start + 4..])
-        .map_err(|e| format!("invalid JSON from peer: {e}"))
+    let connect = async {
+        tor_client
+            .connect((peer_onion, 80))
+            .await
+            .map_err(|e| format!("Tor connect failed: {e}"))
+    };
+    peer_http::post_json(connect, peer_onion, path, payload, peer_http::JSON_REQUEST_TIMEOUT).await
 }
 
 async fn list_circles_handler(
@@ -1047,7 +1058,7 @@ async fn verify_vouched_intro_handler(
 // --- Tor / LAN P2P Protocol Handlers (/api/v1/circle/*) ---
 
 async fn p2p_circle_join(
-    State(state): State<Arc<AppState>>,
+    State(state): State<P2pState>,
     Json(req): Json<circles::CircleJoinRequest>,
 ) -> Result<Json<circles::CircleJoinResponse>, StatusCode> {
     let resp = {
@@ -1072,7 +1083,7 @@ async fn p2p_circle_join(
 }
 
 async fn p2p_circle_envelope(
-    State(state): State<Arc<AppState>>,
+    State(state): State<P2pState>,
     Json(env): Json<circles::CircleEnvelopeWire>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let mut engine = state.circle_engine.lock().await;
@@ -1089,7 +1100,7 @@ async fn p2p_circle_envelope(
 }
 
 async fn p2p_circle_sync(
-    State(state): State<Arc<AppState>>,
+    State(state): State<P2pState>,
     Json(req): Json<circles::CircleBatchSyncRequest>,
 ) -> Result<Json<circles::CircleBatchSyncResponse>, StatusCode> {
     let mut engine = state.circle_engine.lock().await;

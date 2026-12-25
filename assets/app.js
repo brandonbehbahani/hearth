@@ -2,6 +2,11 @@ let activeCircleId = null;
 let cachedCircles = [];
 let shouldAutoScroll = true;
 let activeSafetyTarget = null;
+let messageRequestSeq = 0;
+let renderedMessageSeq = 0;
+let attachments = new Map(); // the active Circle's attachments, by manifest envelope_id
+let attachmentStorage = null;
+let pendingFile = null; // the open "send a file" panel: { circleId, file, xhr }
 
 function setFeedback(text, isError = false) {
     const el = document.getElementById('circle-feedback');
@@ -184,6 +189,499 @@ async function issueBridgeIntro(circleId, member) {
     }
 }
 
+// Only touch the DOM when the text differs, so refreshes keep the user's text selection.
+function setText(el, text) {
+    if (el.textContent !== text) el.textContent = text;
+}
+
+function createEmptyFeedRow() {
+    const empty = document.createElement('div');
+    empty.className = 'message muted';
+    empty.dataset.emptyState = 'true';
+    const sys = document.createElement('span');
+    sys.className = 'user';
+    sys.textContent = 'CIRCLE';
+    const txt = document.createElement('span');
+    txt.className = 'text';
+    txt.textContent = 'No messages in this Circle yet. Messages are encrypted with hybrid PQ MLS and synced on a steady cover-traffic cadence.';
+    empty.appendChild(sys);
+    empty.appendChild(txt);
+    return empty;
+}
+
+function createMessageRow(envelopeId) {
+    const row = document.createElement('div');
+    row.className = 'message';
+    row.dataset.envelopeId = envelopeId;
+
+    const user = document.createElement('span');
+    user.className = 'user';
+    const ts = document.createElement('span');
+    ts.className = 'timestamp';
+    const body = document.createElement('div');
+    body.className = 'text';
+
+    row.appendChild(user);
+    row.appendChild(ts);
+    row.appendChild(body);
+    return row;
+}
+
+function updateMessageRow(row, msg) {
+    const attachment = attachments.get(msg.envelope_id);
+    row.classList.toggle('is-bridged', msg.content.startsWith('[BRIDGE'));
+
+    const user = row.querySelector('.user');
+    setText(user, msg.author_name);
+    user.title = `Peer ID: ${msg.author_peer_id}`;
+    setText(row.querySelector('.timestamp'), `[E${msg.epoch}] ${msg.client_timestamp}`);
+
+    // An attachment's message text only tells older versions to update, so show the caption
+    const text = row.querySelector('.text');
+    const caption = attachment ? attachment.caption : msg.content;
+    setText(text, caption ? `🔒 ${caption}` : '');
+    text.classList.toggle('hidden', !caption);
+
+    if (attachment) syncAttachmentCard(row, msg, attachment);
+    syncBridgeSelect(row, msg);
+}
+
+// Add, update, or remove a row's "Bridge →" select to match the current set of Circles.
+function syncBridgeSelect(row, msg) {
+    let select = row.querySelector('.bridge-select');
+    if (!msg.shareable || cachedCircles.length < 2) {
+        if (select) select.remove();
+        return;
+    }
+
+    if (!select) {
+        select = document.createElement('select');
+        select.className = 'bridge-select';
+        select.addEventListener('change', async () => {
+            const targetId = select.value;
+            if (!targetId) return;
+            select.value = '';
+            await bridgeMessage(activeCircleId, row.dataset.envelopeId, targetId);
+        });
+        row.appendChild(select);
+    }
+
+    const wanted = [['', 'Bridge →']];
+    for (const c of cachedCircles) {
+        if (c.circle_id !== activeCircleId) wanted.push([c.circle_id, c.name]);
+    }
+    const unchanged = select.options.length === wanted.length
+        && wanted.every(([value, label], i) =>
+            select.options[i].value === value && select.options[i].textContent === label);
+    if (unchanged) return;
+
+    select.textContent = '';
+    for (const [value, label] of wanted) {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = label;
+        select.appendChild(opt);
+    }
+}
+
+function formatSize(bytes) {
+    if (bytes < 1024) return `${bytes} bytes`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function attachmentUrl(circleId, envelopeId, action = '') {
+    return `/circles/${encodeURIComponent(circleId)}/attachments/${encodeURIComponent(envelopeId)}${action}`;
+}
+
+function addElement(parent, tag, className) {
+    const el = document.createElement(tag);
+    el.className = className;
+    parent.appendChild(el);
+    return el;
+}
+
+// Each card keeps the same elements for its whole life; updates only change text and visibility.
+function createAttachmentCard(circleId, envelopeId) {
+    const root = document.createElement('div');
+    root.className = 'attachment';
+    const card = { root, circleId, envelopeId, state: '', own: false, media: 'none', busy: false };
+
+    card.name = addElement(root, 'div', 'attachment-name');
+    card.meta = addElement(root, 'div', 'attachment-meta');
+    card.player = addElement(root, 'div', 'attachment-media hidden');
+    card.progress = addElement(root, 'progress', 'attachment-progress hidden');
+    card.status = addElement(root, 'div', 'attachment-status');
+    card.error = addElement(root, 'div', 'attachment-status feedback-error hidden');
+    card.error.setAttribute('role', 'alert');
+
+    const actions = addElement(root, 'div', 'attachment-actions');
+    const button = (onClick) => {
+        const el = addElement(actions, 'button', 'mini-btn hidden');
+        el.type = 'button';
+        el.addEventListener('click', onClick);
+        return el;
+    };
+    card.download = button(() => attachmentAction(card, 'POST', '/download'));
+    card.pause = button(() => attachmentAction(card, 'POST', '/pause'));
+    card.pause.textContent = 'Pause';
+    card.save = addElement(actions, 'a', 'mini-btn hidden');
+    card.save.textContent = 'Save';
+    card.save.href = attachmentUrl(circleId, envelopeId, '/content?download=1');
+    card.save.download = '';
+    card.remove = button(() => {
+        if (card.state === 'ready') {
+            let question = 'Removes the file from this device. Other members keep their copies.';
+            if (card.own) question += ' If nobody has downloaded it yet, it will be gone for everyone.';
+            if (!window.confirm(question)) return;
+        }
+        attachmentAction(card, 'DELETE');
+    });
+    return card;
+}
+
+function showCardError(card, message) {
+    setText(card.error, message);
+    card.error.classList.toggle('hidden', !message);
+}
+
+async function attachmentAction(card, method, action) {
+    if (card.busy) return;
+    card.busy = true;
+    showCardError(card, '');
+    try {
+        const res = await fetch(attachmentUrl(card.circleId, card.envelopeId, action), {
+            method,
+            headers: { 'X-Hearth-Request': '1' },
+        });
+        if (!res.ok) showCardError(card, await res.text());
+    } catch (e) {
+        showCardError(card, `Request failed: ${e}`);
+    }
+    card.busy = false;
+    await refreshActiveMessages();
+}
+
+const DOWNLOAD_LABELS = {
+    remote: 'Download',
+    paused: 'Resume',
+    failed: 'Retry',
+    unavailable: 'Retry',
+    deleted: 'Download again',
+};
+
+function attachmentStatusText(msg, att) {
+    const percent = Math.floor((att.bytes_present / att.size) * 100);
+    const before = `From ${msg.author_name} · ${formatSize(att.size)}. Stored on this device until you delete it. Only open files from people you trust.`;
+    switch (att.state) {
+        case 'remote': return before;
+        case 'queued':
+            return att.chunks_present === 0
+                ? 'Waiting for a member who has this file'
+                : `Waiting for a member who has the rest of this file (${percent}% here)`;
+        case 'downloading':
+            return `Downloading… ${formatSize(att.bytes_present)} of ${formatSize(att.size)} (${percent}%)`;
+        case 'paused': return `Paused at ${percent}%`;
+        case 'failed': return 'Failed: the data did not match the file that was announced, so it was removed.';
+        case 'unavailable': return 'No reachable member has this file';
+        case 'deleted': return `Deleted from this device. ${before}`;
+        case 'ready': return att.purpose === 'own' ? 'Available while you are online' : '';
+        default: return '';
+    }
+}
+
+const attachmentCards = new WeakMap(); // feed row -> card
+
+function syncAttachmentCard(row, msg, att) {
+    let card = attachmentCards.get(row);
+    if (!card) {
+        card = createAttachmentCard(msg.circle_id, msg.envelope_id);
+        attachmentCards.set(row, card);
+        row.querySelector('.text').after(card.root);
+    }
+
+    setText(card.name, `📎 ${att.name}`);
+    setText(card.meta, `${formatSize(att.size)} · ${att.mime} (sender's claim)`);
+    setText(card.status, attachmentStatusText(msg, att));
+
+    const active = ['queued', 'downloading', 'paused'].includes(att.state);
+    card.progress.classList.toggle('hidden', !active);
+    if (active) {
+        card.progress.max = att.size;
+        card.progress.value = att.bytes_present;
+    }
+
+    if (att.state !== card.state) {
+        // The last error was about the previous state
+        showCardError(card, '');
+        card.state = att.state;
+        card.root.dataset.state = att.state;
+        const downloadLabel = DOWNLOAD_LABELS[att.state];
+        if (downloadLabel) card.download.textContent = downloadLabel;
+        card.download.classList.toggle('hidden', !downloadLabel);
+        card.pause.classList.toggle('hidden', !['queued', 'downloading'].includes(att.state));
+        card.save.classList.toggle('hidden', att.state !== 'ready');
+        card.remove.textContent = active ? 'Cancel' : 'Delete';
+        card.remove.classList.toggle('hidden', !active && att.state !== 'ready');
+    }
+    card.own = att.purpose === 'own';
+
+    if (att.state !== 'ready') {
+        removeAttachmentMedia(card);
+    } else if (card.media === 'none') {
+        showAttachmentMedia(card, att.name);
+    }
+}
+
+// Runs once per download. The element then stays until the file is deleted, and its src is never
+// set again, so refreshes cannot interrupt playback.
+async function showAttachmentMedia(card, name) {
+    const attempt = {};
+    card.media = attempt;
+    const url = attachmentUrl(card.circleId, card.envelopeId, '/content');
+    let type = null;
+    try {
+        // The node decides the type from the file itself; the sender's claim is not used
+        const res = await fetch(url, { method: 'HEAD' });
+        if (res.ok) type = res.headers.get('Content-Type') || '';
+    } catch (_) {
+        // Tried again on the next refresh
+    }
+    if (card.media !== attempt) return; // deleted meanwhile
+    if (type === null) {
+        card.media = 'none';
+        return;
+    }
+    card.media = 'shown';
+
+    const kind = type.split('/')[0];
+    if (!['video', 'audio', 'image'].includes(kind)) return;
+    const media = document.createElement(kind === 'image' ? 'img' : kind);
+    if (kind === 'image') {
+        media.loading = 'lazy';
+        media.alt = name;
+    } else {
+        media.controls = true;
+        media.preload = 'metadata';
+        media.setAttribute('aria-label', name);
+    }
+    media.addEventListener(kind === 'image' ? 'load' : 'loadedmetadata', scrollToBottom);
+    media.addEventListener('error', () => {
+        if (card.player.contains(media)) {
+            showCardError(card, 'This browser cannot show this file. It may use an unsupported codec, or be damaged. You can still save it.');
+        }
+    });
+    media.src = url;
+    card.player.appendChild(media);
+    card.player.classList.remove('hidden');
+}
+
+function removeAttachmentMedia(card) {
+    card.media = 'none';
+    const media = card.player.firstElementChild;
+    if (!media) return;
+    media.remove();
+    card.player.classList.add('hidden');
+    if (media.pause) media.pause();
+    media.removeAttribute('src');
+    if (media.load) media.load(); // drops what the browser has buffered
+}
+
+// --- Sending a file ---
+
+const STRIPPABLE_IMAGE_NAMES = { 'image/jpeg': 'JPEG', 'image/png': 'PNG', 'image/webp': 'WebP' };
+
+// The type of a still image whose metadata can be removed by re-encoding it, or null.
+async function strippableImageType(file) {
+    const head = new Uint8Array(await file.slice(0, 32).arrayBuffer());
+    const ascii = (bytes, start, end) => String.fromCharCode(...bytes.subarray(start, end));
+    if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return 'image/jpeg';
+    if (ascii(head, 0, 4) === 'RIFF' && ascii(head, 8, 12) === 'WEBP') {
+        const animated = ascii(head, 12, 16) === 'VP8X' && (head[20] & 0x02) !== 0;
+        return animated ? null : 'image/webp';
+    }
+    if (ascii(head, 0, 8) !== '\x89PNG\r\n\x1a\n') return null;
+    // An animated PNG has an acTL chunk before its image data
+    let offset = 8;
+    while (offset + 8 <= file.size) {
+        const chunk = new Uint8Array(await file.slice(offset, offset + 8).arrayBuffer());
+        const type = ascii(chunk, 4, 8);
+        if (type === 'acTL') return null;
+        if (type === 'IDAT') break;
+        offset += 12 + new DataView(chunk.buffer).getUint32(0);
+    }
+    return 'image/png';
+}
+
+// Some privacy settings make canvases return random pixels, which would ruin the image.
+function canvasIsReadable() {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 8;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return false;
+    ctx.fillStyle = 'rgb(200, 100, 50)';
+    ctx.fillRect(0, 0, 8, 8);
+    const pixels = ctx.getImageData(0, 0, 8, 8).data;
+    return [200, 100, 50, 255].every((want, i) => {
+        for (let p = i; p < pixels.length; p += 4) {
+            if (Math.abs(pixels[p] - want) > 8) return false;
+        }
+        return true;
+    });
+}
+
+// Re-encode an image, which leaves out location, device, and other metadata. Throws rather than
+// return the original. createImageBitmap applies the EXIF rotation and needs no blob: URL.
+async function reencodeImage(file, type) {
+    if (!canvasIsReadable()) throw new Error('this browser blocks reading images');
+    const bitmap = await createImageBitmap(file);
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('the image is too large for this browser');
+    ctx.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, type, 0.92));
+    canvas.width = canvas.height = 0; // free the memory now
+    if (!blob) throw new Error('the image is too large for this browser');
+    return blob;
+}
+
+function setAttachStatus(text, isError = false) {
+    const el = document.getElementById('attach-status');
+    setText(el, text);
+    el.className = isError ? 'feedback feedback-error' : 'feedback';
+}
+
+function setAttachProgress(value) {
+    const bar = document.getElementById('attach-progress');
+    bar.classList.toggle('hidden', value === null);
+    bar.value = value || 0;
+}
+
+async function openAttachPanel(file) {
+    const circle = cachedCircles.find((c) => c.circle_id === activeCircleId);
+    if (!circle) return;
+    const pending = { circleId: circle.circle_id, file, xhr: null };
+    pendingFile = pending;
+
+    document.getElementById('attach-title').textContent = `SEND A FILE TO ${circle.name}`;
+    document.getElementById('attach-name-input').value = file.name;
+    document.getElementById('attach-caption-input').value = '';
+    document.getElementById('attach-original-input').checked = false;
+    document.getElementById('attach-original-toggle').classList.add('hidden');
+    document.getElementById('attach-send-btn').disabled = true;
+    setAttachProgress(null);
+    let info = formatSize(file.size);
+    if (attachmentStorage) {
+        const used = attachmentStorage.stored + attachmentStorage.reserved;
+        info += ` · this Circle uses ${formatSize(used)} of ${formatSize(attachmentStorage.circle_cap_bytes)} on this device`;
+    }
+    setAttachStatus(info);
+    document.getElementById('attach-panel').classList.remove('hidden');
+
+    if (file.size === 0) {
+        setAttachStatus('This file is empty.', true);
+        return;
+    }
+    if (attachmentStorage && file.size > attachmentStorage.max_file_bytes) {
+        setAttachStatus(`${formatSize(file.size)} is over the ${formatSize(attachmentStorage.max_file_bytes)} limit.`, true);
+        return;
+    }
+    try {
+        pending.imageType = await strippableImageType(file);
+    } catch (e) {
+        if (pendingFile === pending) setAttachStatus(`Cannot read this file: ${e}`, true);
+        return;
+    }
+    if (pendingFile !== pending) return;
+    if (pending.imageType) {
+        document.getElementById('attach-original-label').textContent =
+            `Send original (keeps hidden details such as location; otherwise the ${STRIPPABLE_IMAGE_NAMES[pending.imageType]} is re-encoded without them)`;
+        document.getElementById('attach-original-toggle').classList.remove('hidden');
+    }
+    document.getElementById('attach-send-btn').disabled = false;
+    document.getElementById('attach-name-input').focus();
+}
+
+function closeAttachPanel() {
+    const pending = pendingFile;
+    pendingFile = null;
+    if (pending && pending.xhr) pending.xhr.abort(); // the node then deletes what it has stored
+    document.getElementById('attach-panel').classList.add('hidden');
+    document.getElementById('attach-file-input').value = '';
+}
+
+// fetch cannot report upload progress.
+function uploadFile(pending, form) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        pending.xhr = xhr;
+        xhr.open('POST', `/circles/${encodeURIComponent(pending.circleId)}/attachments`);
+        xhr.setRequestHeader('X-Hearth-Request', '1');
+        xhr.upload.onprogress = (e) => {
+            if (pendingFile !== pending || !e.lengthComputable) return;
+            setAttachProgress(e.loaded / e.total);
+            setAttachStatus(`Preparing… ${Math.floor((e.loaded / e.total) * 100)}%`);
+        };
+        xhr.onload = () => {
+            if (xhr.status === 200) resolve();
+            else reject(new Error(xhr.responseText || `HTTP ${xhr.status}`));
+        };
+        xhr.onerror = () => reject(new Error('the connection to the local node failed'));
+        xhr.send(form);
+    });
+}
+
+async function sendPendingFile() {
+    const pending = pendingFile;
+    const sendBtn = document.getElementById('attach-send-btn');
+    if (!pending || sendBtn.disabled) return;
+    sendBtn.disabled = true;
+
+    const authorName = document.getElementById('circle-author-input').value.trim() || 'Member';
+    let name = document.getElementById('attach-name-input').value.trim() || pending.file.name;
+    const caption = document.getElementById('attach-caption-input').value.trim();
+    const sendOriginal = document.getElementById('attach-original-input').checked;
+    let content = pending.file;
+    try {
+        if (pending.imageType && !sendOriginal) {
+            setAttachStatus('Removing hidden details…');
+            try {
+                content = await reencodeImage(pending.file, pending.imageType);
+            } catch (e) {
+                throw new Error(`Could not remove hidden details: ${e.message}. Nothing was sent. Tick "Send original" to send the file as it is.`);
+            }
+            // Browsers that cannot write WebP return a PNG
+            if (content.type !== pending.imageType) name = `${name.replace(/\.[^.]*$/, '')}.png`;
+        }
+        if (pendingFile !== pending) return; // cancelled
+
+        localStorage.setItem('hearth_display_name', authorName);
+        const form = new FormData();
+        form.append('author_name', authorName);
+        form.append('caption', caption);
+        form.append('mime', content.type);
+        form.append('file', content, name); // must be last
+        await uploadFile(pending, form);
+    } catch (e) {
+        if (pendingFile !== pending) return;
+        pending.xhr = null;
+        setAttachProgress(null);
+        setAttachStatus(e.message, true);
+        sendBtn.disabled = false;
+        return;
+    }
+    if (pendingFile === pending) {
+        pending.xhr = null;
+        closeAttachPanel();
+    }
+    await refreshActiveMessages();
+}
+
+// Runs every 2.5 s. Rows are matched by envelope_id and kept in place, never rebuilt, so
+// playing media, text selections, and open controls survive a refresh.
 function renderMessages(messages) {
     const feed = document.getElementById('message-feed');
     if (!feed) return;
@@ -191,67 +689,36 @@ function renderMessages(messages) {
     const distanceFromBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
     shouldAutoScroll = distanceFromBottom < 120;
 
-    feed.textContent = '';
     if (messages.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'message muted';
-        const sys = document.createElement('span');
-        sys.className = 'user';
-        sys.textContent = 'CIRCLE';
-        const txt = document.createElement('span');
-        txt.className = 'text';
-        txt.textContent = 'No messages in this Circle yet. Messages are encrypted with hybrid PQ MLS and synced on a steady cover-traffic cadence.';
-        empty.appendChild(sys);
-        empty.appendChild(txt);
-        feed.appendChild(empty);
+        if (!feed.querySelector('[data-empty-state]')) {
+            feed.textContent = '';
+            feed.appendChild(createEmptyFeedRow());
+        }
         return;
     }
 
-    for (const msg of messages) {
-        const row = document.createElement('div');
-        row.className = msg.content.startsWith('[BRIDGE') ? 'message is-bridged' : 'message';
-
-        const user = document.createElement('span');
-        user.className = 'user';
-        user.textContent = msg.author_name;
-        user.title = `Peer ID: ${msg.author_peer_id}`;
-
-        const ts = document.createElement('span');
-        ts.className = 'timestamp';
-        ts.textContent = `[E${msg.epoch}] ${msg.client_timestamp}`;
-
-        const body = document.createElement('div');
-        body.className = 'text';
-        body.textContent = `🔒 ${msg.content}`;
-
-        row.appendChild(user);
-        row.appendChild(ts);
-        row.appendChild(body);
-
-        if (msg.shareable && cachedCircles.length > 1) {
-            const bridgeSelect = document.createElement('select');
-            bridgeSelect.className = 'bridge-select';
-            const placeholder = document.createElement('option');
-            placeholder.value = '';
-            placeholder.textContent = 'Bridge →';
-            bridgeSelect.appendChild(placeholder);
-            for (const c of cachedCircles) {
-                if (c.circle_id === activeCircleId) continue;
-                const opt = document.createElement('option');
-                opt.value = c.circle_id;
-                opt.textContent = c.name;
-                bridgeSelect.appendChild(opt);
-            }
-            bridgeSelect.addEventListener('change', async () => {
-                const targetId = bridgeSelect.value;
-                if (!targetId) return;
-                bridgeSelect.value = '';
-                await bridgeMessage(activeCircleId, msg.envelope_id, targetId);
-            });
-            row.appendChild(bridgeSelect);
+    const wantedIds = new Set(messages.map((msg) => msg.envelope_id));
+    const rows = new Map();
+    for (const el of Array.from(feed.children)) {
+        const id = el.dataset.envelopeId;
+        if (id && wantedIds.has(id)) {
+            rows.set(id, el);
+        } else {
+            el.remove(); // a message no longer listed, or a placeholder
         }
+    }
 
-        feed.appendChild(row);
+    // `next` is the row expected at this position. Rows already in order are not moved,
+    // because re-inserting a media element would interrupt playback.
+    let next = feed.firstElementChild;
+    for (const msg of messages) {
+        const row = rows.get(msg.envelope_id) || createMessageRow(msg.envelope_id);
+        updateMessageRow(row, msg);
+        if (row === next) {
+            next = next.nextElementSibling;
+        } else {
+            feed.insertBefore(row, next);
+        }
     }
 
     scrollToBottom();
@@ -339,6 +806,7 @@ function updateActiveCircleHeader(circle) {
     const sendBtn = document.getElementById('circle-send-btn');
 
     if (!circle) return;
+    document.getElementById('attach-btn').disabled = false;
     nameEl.textContent = circle.name;
     metaEl.textContent = `Epoch ${circle.current_epoch} · ${circle.trust_policy} · ${circle.ciphersuite}`;
     inviteBtn.disabled = false;
@@ -350,6 +818,15 @@ function updateActiveCircleHeader(circle) {
 }
 
 async function selectCircle(circleId) {
+    if (circleId !== activeCircleId) {
+        // Drop the previous Circle's rows now rather than when the new messages arrive
+        const feed = document.getElementById('message-feed');
+        if (feed) feed.textContent = '';
+        attachments = new Map();
+        attachmentStorage = null;
+        // Never let a file chosen for one Circle be sent to another. A running upload keeps its Circle.
+        if (pendingFile && !pendingFile.xhr) closeAttachPanel();
+    }
     activeCircleId = circleId;
     renderCircles();
     const circle = cachedCircles.find((c) => c.circle_id === circleId);
@@ -361,10 +838,22 @@ async function selectCircle(circleId) {
 
 async function refreshActiveMessages() {
     if (!activeCircleId) return;
+    const circleId = activeCircleId;
+    const seq = ++messageRequestSeq;
     try {
-        const res = await fetch(`/circles/${encodeURIComponent(activeCircleId)}/messages`);
+        const base = `/circles/${encodeURIComponent(circleId)}`;
+        const [res, filesRes] = await Promise.all([fetch(`${base}/messages`), fetch(`${base}/attachments`)]);
         if (!res.ok) return;
         const msgs = await res.json();
+        const files = filesRes.ok ? await filesRes.json() : null;
+        // Ignore a response for a Circle the user has left, or one overtaken by a newer response
+        if (circleId !== activeCircleId || seq < renderedMessageSeq) return;
+        renderedMessageSeq = seq;
+        // On an error keep the last list, so that players stay
+        if (files) {
+            attachments = new Map(files.attachments.map((a) => [a.manifest_envelope_id, a]));
+            attachmentStorage = files.storage;
+        }
         renderMessages(msgs);
     } catch (_) {
         // Ignore transient errors
@@ -628,6 +1117,25 @@ document.addEventListener('DOMContentLoaded', () => {
     if (toggleMembersBtn) {
         toggleMembersBtn.addEventListener('click', () => membersPanel.classList.toggle('hidden'));
     }
+
+    const attachInput = document.getElementById('attach-file-input');
+    document.getElementById('attach-btn').addEventListener('click', () => {
+        if (!pendingFile || !pendingFile.xhr) attachInput.click();
+    });
+    attachInput.addEventListener('change', () => {
+        if (attachInput.files.length > 0) openAttachPanel(attachInput.files[0]);
+    });
+    document.getElementById('attach-cancel-btn').addEventListener('click', closeAttachPanel);
+    document.getElementById('attach-panel').addEventListener('submit', (e) => {
+        e.preventDefault();
+        sendPendingFile();
+    });
+
+    // Media that finishes loading makes the feed taller, so remember whether it was at the bottom
+    const feed = document.getElementById('message-feed');
+    feed.addEventListener('scroll', () => {
+        shouldAutoScroll = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120;
+    });
 
     if (chatForm) {
         chatForm.addEventListener('submit', async (e) => {
