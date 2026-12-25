@@ -1427,8 +1427,15 @@ impl CircleEngine {
         self.provider.persist()?;
 
         let cs_name = format!("{:?}", CIRCLE_CIPHERSUITE);
+        // Upsert, not INSERT OR REPLACE: on a re-join, REPLACE deletes the existing row first, and
+        // ON DELETE CASCADE then wipes the Circle's envelopes, messages, members, and invites.
         sqlx::query(
-            "INSERT OR REPLACE INTO circles (circle_id, name, trust_policy, ciphersuite, current_epoch) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO circles (circle_id, name, trust_policy, ciphersuite, current_epoch) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(circle_id) DO UPDATE SET
+                name = excluded.name,
+                trust_policy = excluded.trust_policy,
+                ciphersuite = excluded.ciphersuite,
+                current_epoch = excluded.current_epoch",
         )
         .bind(&resp.circle_id)
         .bind(&resp.circle_name)
@@ -1439,9 +1446,20 @@ impl CircleEngine {
         .await
         .map_err(|e| format!("db insert joined circle failed: {e}"))?;
 
+        // Keep our local `verified` flag on a re-join, but only while the signing key is the one
+        // that was verified: `resp.members` is not covered by the response signature.
         for m in &resp.members {
             sqlx::query(
-                "INSERT OR REPLACE INTO circle_members (circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO circle_members (circle_id, peer_id, onion_address, display_name, signing_public_key, role, vouched_by, joined_epoch, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(circle_id, peer_id) DO UPDATE SET
+                    verified = verified AND signing_public_key = excluded.signing_public_key,
+                    onion_address = excluded.onion_address,
+                    display_name = excluded.display_name,
+                    signing_public_key = excluded.signing_public_key,
+                    role = excluded.role,
+                    vouched_by = excluded.vouched_by,
+                    joined_epoch = excluded.joined_epoch,
+                    status = excluded.status",
             )
             .bind(&m.circle_id)
             .bind(&m.peer_id)
@@ -2155,6 +2173,106 @@ mod tests {
         let resp = alice.accept_join_request(&alice_db, &req).await.unwrap();
         bob.complete_join(&bob_db, &invite, &resp).await.unwrap();
         TwoNodes { alice, alice_db, bob, bob_db, circle_id: circle.circle_id }
+    }
+
+    /// Bob loses `mls_store.json` but keeps his identity and `chat.db`, so Alice evicts and
+    /// re-invites him. (With the old MLS state still present, OpenMLS refuses the Welcome with
+    /// `GroupAlreadyExists` before any SQL runs.) `edit` can alter the unsigned member list.
+    async fn rejoin_bob(nodes: &mut TwoNodes, edit: impl FnOnce(&mut CircleJoinResponse)) {
+        let TwoNodes { alice, alice_db, bob, bob_db, circle_id } = nodes;
+        *bob = make_engine(BOB_ONION, 22);
+        alice.remove_member(alice_db, circle_id, bob.peer_id()).await.unwrap();
+        let (invite, _) = alice.create_invite(alice_db, circle_id, 3600, None).await.unwrap();
+        let req = bob.build_join_request(&invite, "Bob").unwrap();
+        let mut resp = alice.accept_join_request(alice_db, &req).await.unwrap();
+        edit(&mut resp);
+        let joined = bob.complete_join(bob_db, &invite, &resp).await.unwrap();
+        assert_eq!(joined.current_epoch, 3);
+    }
+
+    async fn is_verified(pool: &SqlitePool, circle_id: &str, peer_id: &str) -> bool {
+        let members = CircleEngine::list_members(pool, circle_id).await.unwrap();
+        members.iter().find(|m| m.peer_id == peer_id).unwrap().verified
+    }
+
+    #[tokio::test]
+    async fn rejoining_a_circle_keeps_history_and_verified_members() {
+        async fn snapshot(n: &TwoNodes) -> (String, Vec<CircleMessageRecord>, i64, i64, String) {
+            let envelopes = CircleEngine::list_envelopes(&n.bob_db, &n.circle_id).await.unwrap();
+            let count = |sql: &'static str| {
+                sqlx::query_scalar::<_, i64>(sql).bind(&n.circle_id).fetch_one(&n.bob_db)
+            };
+            (
+                serde_json::to_string(&envelopes).unwrap(),
+                n.bob.list_messages(&n.bob_db, &n.circle_id).await.unwrap(),
+                count("SELECT COUNT(*) FROM circle_invites WHERE circle_id = ?").await.unwrap(),
+                count("SELECT COUNT(*) FROM lanterns WHERE circle_id = ?").await.unwrap(),
+                sqlx::query_scalar("SELECT created_at FROM circles WHERE circle_id = ?")
+                    .bind(&n.circle_id)
+                    .fetch_one(&n.bob_db)
+                    .await
+                    .unwrap(),
+            )
+        }
+
+        let mut nodes = alice_and_bob().await;
+        let id = nodes.circle_id.clone();
+        for text in ["one", "two"] {
+            let (env, _) = nodes
+                .alice
+                .send_message(&nodes.alice_db, &id, "Alice", text, false)
+                .await
+                .unwrap();
+            nodes.bob.process_envelope(&nodes.bob_db, &env).await.unwrap();
+        }
+        nodes.bob.send_message(&nodes.bob_db, &id, "Bob", "three", false).await.unwrap();
+        nodes.bob.create_invite(&nodes.bob_db, &id, 3600, None).await.unwrap();
+        sqlx::query("INSERT INTO lanterns (lantern_id, circle_id, onion_address) VALUES ('l', ?, 'x')")
+            .bind(&id)
+            .execute(&nodes.bob_db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE circles SET created_at = '2020-01-01 00:00:00'")
+            .execute(&nodes.bob_db)
+            .await
+            .unwrap();
+        let alice_id = nodes.alice.peer_id().to_string();
+        CircleEngine::set_member_verified(&nodes.bob_db, &id, &alice_id, true).await.unwrap();
+
+        let before = snapshot(&nodes).await;
+        let texts: Vec<_> = before.1.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, ["one", "two", "three"]);
+        assert_eq!((before.2, before.3), (1, 1));
+
+        rejoin_bob(&mut nodes, |_| {}).await;
+
+        assert_eq!(snapshot(&nodes).await, before);
+        assert!(is_verified(&nodes.bob_db, &id, &alice_id).await);
+
+        // The re-joined node still works at the new epoch
+        let (env, _) = nodes
+            .alice
+            .send_message(&nodes.alice_db, &id, "Alice", "four", false)
+            .await
+            .unwrap();
+        nodes.bob.process_envelope(&nodes.bob_db, &env).await.unwrap();
+        assert_eq!(nodes.bob.list_messages(&nodes.bob_db, &id).await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn rejoining_clears_verified_when_a_members_key_changed() {
+        let mut nodes = alice_and_bob().await;
+        let id = nodes.circle_id.clone();
+        let alice_id = nodes.alice.peer_id().to_string();
+        CircleEngine::set_member_verified(&nodes.bob_db, &id, &alice_id, true).await.unwrap();
+
+        rejoin_bob(&mut nodes, |resp| {
+            let alice = resp.members.iter_mut().find(|m| m.peer_id == alice_id).unwrap();
+            alice.signing_public_key = "00".repeat(32);
+        })
+        .await;
+
+        assert!(!is_verified(&nodes.bob_db, &id, &alice_id).await);
     }
 
     /// Inner message JSON as another (older, newer, or buggy) node might encode it.

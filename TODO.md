@@ -165,7 +165,7 @@ Goal: each person has a display name, avatar, and short bio that other Circle me
   - Nothing is shared until the user saves and chooses which Circles receive it.
   - Verify: decision recorded in the PR.
 - [ ] **U2. Add profile tables to `init_circle_tables`.** Proposed: `local_profile` and `circle_member_profiles`, keyed by `(circle_id, peer_id)` *(new)*.
-  - Use a separate table, not new `circle_members` columns. The join code uses `INSERT OR REPLACE` on that table, which would erase them. Profiles must also be storable for members missing from it (M2).
+  - Use a separate table, not new `circle_members` columns. `accept_join_request` uses `INSERT OR REPLACE` on that table, which would erase them. Profiles must also be storable for members missing from it (M2).
   - Seal name, bio, and avatar with `seal_db_text`. Existing `display_name` columns stay plaintext, so say so in the docs.
   - Verify: `cargo test`, with new schema and at-rest encryption tests.
 
@@ -213,6 +213,11 @@ All fixes below are proposals. "Blocks" marks tasks that feature work depends on
 - [ ] **M5. Check whether messages sent during a membership change are lost.** The MLS configs in `create_circle` and `complete_join` do not set a past-epoch window, and nothing handles two members committing at once. Confirm the OpenMLS 0.9 defaults and write a test before proposing a fix. Keeping old epoch keys weakens forward secrecy.
   - Verify: new test that delivers an epoch N message after the commit to N+1, and one with two competing commits.
 
+- [x] **M19. Stop a re-join from wiping the Circle's history.** (Found and fixed 2026-12-25.) `complete_join` ran `INSERT OR REPLACE INTO circles`, which deletes the existing row first. `ON DELETE CASCADE` then removed that Circle's envelopes, messages, members, invites, and Lanterns. It happened when a node that kept `chat.db` but lost `mls_store.json` was evicted and invited again.
+  - Fix: both statements in `complete_join` are now `ON CONFLICT ... DO UPDATE` upserts. `created_at` is kept. A member's `verified` flag is kept only if their signing key is unchanged, because the response's member list is not signed (M10).
+  - Evidence: `rejoining_a_circle_keeps_history_and_verified_members` fails on the old code (all rows gone) and passes now. `rejoining_clears_verified_when_a_members_key_changed` also passes. `cargo test`: 27 passed, 0 failed. On `feat/media-sharing-design-p1` (PR #4).
+  - Side effect: member rows missing from the join response now survive a re-join, where the cascade used to delete them. See M2.
+
 **Privacy and security**
 
 - [ ] **M6. Restore cover padding for Circles with history.** `sign_batch_sync_request` pads only when `envelopes` is empty, but the worker passes full history. M3 may resolve this, so do it afterward.
@@ -250,3 +255,4 @@ All fixes below are proposals. "Blocks" marks tasks that feature work depends on
 | Date | Task | Branch / PR | Verification | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-25 | P1; V1–V3 design draft | `feat/media-sharing-design-p1` (no PR yet) | `cargo build`: OK, no new warnings (1 existing, `BridgeShareAttestation::verify` unused). `cargo test`: 25 passed, 0 failed, 0 ignored (20 existing, 5 new). `cargo clippy --all-targets`: no new warnings (same 4 pre-existing as `main`; the payload on `CircleMessageRecord` is boxed to avoid `large_enum_variant`). Not run: `cargo run` / live Tor | V1–V3 stay open until Brandon approves the design. P10 not done: neither `rjsmin` 1.3.0 nor `jsmin` 3.0.1 reproduces `assets/app.min.js` exactly (M4). |
+| 2026-12-25 | M19 (`complete_join` data loss) | `feat/media-sharing-design-p1`, PR #4 | `cargo build`: OK (1 existing warning). `cargo test`: 27 passed, 0 failed, 0 ignored (25 existing, 2 new); the history test was confirmed to fail on the old code. `cargo clippy --all-targets`: the same 4 existing warnings. Not run: `cargo run` / live Tor | Also marked the media design approved by Brandon. |

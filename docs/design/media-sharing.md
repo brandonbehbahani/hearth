@@ -1,6 +1,6 @@
 # Design: larger file and media sharing with in-interface playback
 
-- **Status:** DRAFT, waiting for Brandon's approval. No transfer, storage, upload, or playback code exists yet.
+- **Status:** Approved by Brandon on 2026-12-25 with all recommended defaults: 100 MiB maximum file; 1 GiB cap per Circle; 512 KiB chunks (64 KiB for tiny files); inline MP4, WebM, MP3, M4A, Ogg, WAV, PNG, JPEG, WebP, and GIF; no Lantern relay; pull, push, and store-and-forward through members; member relay on by default (256 MiB, 24 h) with an off switch; click to download; binary frames; photo metadata stripped by re-encoding, with "send original"; no passphrase requirement, but a warning. No transfer, storage, upload, or playback code exists yet.
 - **Covers:** `TODO.md` section 2 (V1–V13, with V9 and V13 as worded in PR #3).
 - **Date:** 2026-12-25
 - **Decisions needed:** listed in [§16](#16-decisions-for-brandon), each with a recommended default.
