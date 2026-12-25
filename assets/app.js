@@ -2,6 +2,8 @@ let activeCircleId = null;
 let cachedCircles = [];
 let shouldAutoScroll = true;
 let activeSafetyTarget = null;
+let messageRequestSeq = 0;
+let renderedMessageSeq = 0;
 
 function setFeedback(text, isError = false) {
     const el = document.getElementById('circle-feedback');
@@ -184,6 +186,96 @@ async function issueBridgeIntro(circleId, member) {
     }
 }
 
+// Only touch the DOM when the text differs, so refreshes keep the user's text selection.
+function setText(el, text) {
+    if (el.textContent !== text) el.textContent = text;
+}
+
+function createEmptyFeedRow() {
+    const empty = document.createElement('div');
+    empty.className = 'message muted';
+    empty.dataset.emptyState = 'true';
+    const sys = document.createElement('span');
+    sys.className = 'user';
+    sys.textContent = 'CIRCLE';
+    const txt = document.createElement('span');
+    txt.className = 'text';
+    txt.textContent = 'No messages in this Circle yet. Messages are encrypted with hybrid PQ MLS and synced on a steady cover-traffic cadence.';
+    empty.appendChild(sys);
+    empty.appendChild(txt);
+    return empty;
+}
+
+function createMessageRow(envelopeId) {
+    const row = document.createElement('div');
+    row.className = 'message';
+    row.dataset.envelopeId = envelopeId;
+
+    const user = document.createElement('span');
+    user.className = 'user';
+    const ts = document.createElement('span');
+    ts.className = 'timestamp';
+    const body = document.createElement('div');
+    body.className = 'text';
+
+    row.appendChild(user);
+    row.appendChild(ts);
+    row.appendChild(body);
+    return row;
+}
+
+function updateMessageRow(row, msg) {
+    row.classList.toggle('is-bridged', msg.content.startsWith('[BRIDGE'));
+
+    const user = row.querySelector('.user');
+    setText(user, msg.author_name);
+    user.title = `Peer ID: ${msg.author_peer_id}`;
+    setText(row.querySelector('.timestamp'), `[E${msg.epoch}] ${msg.client_timestamp}`);
+    setText(row.querySelector('.text'), `🔒 ${msg.content}`);
+
+    syncBridgeSelect(row, msg);
+}
+
+// Add, update, or remove a row's "Bridge →" select to match the current set of Circles.
+function syncBridgeSelect(row, msg) {
+    let select = row.querySelector('.bridge-select');
+    if (!msg.shareable || cachedCircles.length < 2) {
+        if (select) select.remove();
+        return;
+    }
+
+    if (!select) {
+        select = document.createElement('select');
+        select.className = 'bridge-select';
+        select.addEventListener('change', async () => {
+            const targetId = select.value;
+            if (!targetId) return;
+            select.value = '';
+            await bridgeMessage(activeCircleId, row.dataset.envelopeId, targetId);
+        });
+        row.appendChild(select);
+    }
+
+    const wanted = [['', 'Bridge →']];
+    for (const c of cachedCircles) {
+        if (c.circle_id !== activeCircleId) wanted.push([c.circle_id, c.name]);
+    }
+    const unchanged = select.options.length === wanted.length
+        && wanted.every(([value, label], i) =>
+            select.options[i].value === value && select.options[i].textContent === label);
+    if (unchanged) return;
+
+    select.textContent = '';
+    for (const [value, label] of wanted) {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = label;
+        select.appendChild(opt);
+    }
+}
+
+// Runs every 2.5 s. Rows are matched by envelope_id and kept in place, never rebuilt, so
+// playing media, text selections, and open controls survive a refresh.
 function renderMessages(messages) {
     const feed = document.getElementById('message-feed');
     if (!feed) return;
@@ -191,67 +283,36 @@ function renderMessages(messages) {
     const distanceFromBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
     shouldAutoScroll = distanceFromBottom < 120;
 
-    feed.textContent = '';
     if (messages.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'message muted';
-        const sys = document.createElement('span');
-        sys.className = 'user';
-        sys.textContent = 'CIRCLE';
-        const txt = document.createElement('span');
-        txt.className = 'text';
-        txt.textContent = 'No messages in this Circle yet. Messages are encrypted with hybrid PQ MLS and synced on a steady cover-traffic cadence.';
-        empty.appendChild(sys);
-        empty.appendChild(txt);
-        feed.appendChild(empty);
+        if (!feed.querySelector('[data-empty-state]')) {
+            feed.textContent = '';
+            feed.appendChild(createEmptyFeedRow());
+        }
         return;
     }
 
-    for (const msg of messages) {
-        const row = document.createElement('div');
-        row.className = msg.content.startsWith('[BRIDGE') ? 'message is-bridged' : 'message';
-
-        const user = document.createElement('span');
-        user.className = 'user';
-        user.textContent = msg.author_name;
-        user.title = `Peer ID: ${msg.author_peer_id}`;
-
-        const ts = document.createElement('span');
-        ts.className = 'timestamp';
-        ts.textContent = `[E${msg.epoch}] ${msg.client_timestamp}`;
-
-        const body = document.createElement('div');
-        body.className = 'text';
-        body.textContent = `🔒 ${msg.content}`;
-
-        row.appendChild(user);
-        row.appendChild(ts);
-        row.appendChild(body);
-
-        if (msg.shareable && cachedCircles.length > 1) {
-            const bridgeSelect = document.createElement('select');
-            bridgeSelect.className = 'bridge-select';
-            const placeholder = document.createElement('option');
-            placeholder.value = '';
-            placeholder.textContent = 'Bridge →';
-            bridgeSelect.appendChild(placeholder);
-            for (const c of cachedCircles) {
-                if (c.circle_id === activeCircleId) continue;
-                const opt = document.createElement('option');
-                opt.value = c.circle_id;
-                opt.textContent = c.name;
-                bridgeSelect.appendChild(opt);
-            }
-            bridgeSelect.addEventListener('change', async () => {
-                const targetId = bridgeSelect.value;
-                if (!targetId) return;
-                bridgeSelect.value = '';
-                await bridgeMessage(activeCircleId, msg.envelope_id, targetId);
-            });
-            row.appendChild(bridgeSelect);
+    const wantedIds = new Set(messages.map((msg) => msg.envelope_id));
+    const rows = new Map();
+    for (const el of Array.from(feed.children)) {
+        const id = el.dataset.envelopeId;
+        if (id && wantedIds.has(id)) {
+            rows.set(id, el);
+        } else {
+            el.remove(); // a message no longer listed, or a placeholder
         }
+    }
 
-        feed.appendChild(row);
+    // `next` is the row expected at this position. Rows already in order are not moved,
+    // because re-inserting a media element would interrupt playback.
+    let next = feed.firstElementChild;
+    for (const msg of messages) {
+        const row = rows.get(msg.envelope_id) || createMessageRow(msg.envelope_id);
+        updateMessageRow(row, msg);
+        if (row === next) {
+            next = next.nextElementSibling;
+        } else {
+            feed.insertBefore(row, next);
+        }
     }
 
     scrollToBottom();
@@ -350,6 +411,11 @@ function updateActiveCircleHeader(circle) {
 }
 
 async function selectCircle(circleId) {
+    if (circleId !== activeCircleId) {
+        // Drop the previous Circle's rows now rather than when the new messages arrive
+        const feed = document.getElementById('message-feed');
+        if (feed) feed.textContent = '';
+    }
     activeCircleId = circleId;
     renderCircles();
     const circle = cachedCircles.find((c) => c.circle_id === circleId);
@@ -361,10 +427,15 @@ async function selectCircle(circleId) {
 
 async function refreshActiveMessages() {
     if (!activeCircleId) return;
+    const circleId = activeCircleId;
+    const seq = ++messageRequestSeq;
     try {
-        const res = await fetch(`/circles/${encodeURIComponent(activeCircleId)}/messages`);
+        const res = await fetch(`/circles/${encodeURIComponent(circleId)}/messages`);
         if (!res.ok) return;
         const msgs = await res.json();
+        // Ignore a response for a Circle the user has left, or one overtaken by a newer response
+        if (circleId !== activeCircleId || seq < renderedMessageSeq) return;
+        renderedMessageSeq = seq;
         renderMessages(msgs);
     } catch (_) {
         // Ignore transient errors

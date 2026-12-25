@@ -29,7 +29,7 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 | Create / list Circles | `GET`, `POST /circles`; "Create Circle" form | `src/circles.rs`: `CircleEngine::create_circle`, `list_circles`, `list_members`, `CIRCLE_CIPHERSUITE` | Tables `circles`, `circle_members`; OpenMLS | `member_vouch_join_epoch_forward_secrecy_and_eviction` |
 | MemberVouch invites (single-use, signed, expiring) | `POST /circles/:id/invite`; "Issue Vouch Invite" | `src/circles.rs`: `CircleInvite`, `create_invite`, `derive_invite_id`; `src/main.rs`: `create_circle_invite_handler` | Table `circle_invites` (hashed secret); 24 h default TTL; `hearth://circle-invite/v1/` URI | `multi_circle_isolation_and_invite_tampering_rejected` |
 | Join a Circle | `POST /circles/join` → remote `POST /api/v1/circle/join` | `src/circles.rs`: `build_join_request`, `accept_join_request`, `complete_join`; `src/main.rs`: `join_circle_handler`, `p2p_circle_join` | MLS KeyPackage / Welcome; Tor | `member_vouch_join_epoch_forward_secrecy_and_eviction`, `rejoining_a_circle_keeps_history_and_verified_members`, `rejoining_clears_verified_when_a_members_key_changed` (engine only, no Tor) |
-| Encrypted messaging | `GET`, `POST /circles/:id/messages`; chat form | `src/circles.rs`: `send_message`, `process_envelope`, `list_messages`, `pad_to_bucket`, `compute_envelope_id` | Tables `circle_envelopes`, `circle_messages` | `padding_buckets_roundtrip_and_hide_exact_length`, `multi_circle_isolation_and_invite_tampering_rejected` |
+| Encrypted messaging | `GET`, `POST /circles/:id/messages`; chat form | `src/circles.rs`: `send_message`, `process_envelope`, `list_messages`, `pad_to_bucket`, `compute_envelope_id` | Tables `circle_envelopes`, `circle_messages` | `padding_buckets_roundtrip_and_hide_exact_length`, `multi_circle_isolation_and_invite_tampering_rejected`, `list_messages_returns_the_newest_messages_in_ascending_order` |
 | Typed message payload (format only; no feature uses it yet) | None; optional `payload` inside the encrypted message | `src/circles.rs`: `InnerPayload`, `CircleInnerMessage::decode`, `send_message_with_payload` | Not stored and not sent to the UI | `typed_payload_round_trips_between_two_engines`, `unknown_payload_type_falls_back_to_content_and_is_stored`, `malformed_payload_falls_back_to_content_and_is_stored`, `old_format_message_without_payload_is_stored`, `plain_text_inner_message_encoding_is_unchanged_by_payload_field` |
 | Batched sync and cover padding | Background worker → `POST /api/v1/circle/sync` | `src/main.rs`: worker in `main`, `tor_post_json`, `p2p_circle_sync`; `src/circles.rs`: `sign_batch_sync_request`, `handle_batch_sync` | `HEARTH_SYNC_INTERVAL_SECS`, `HEARTH_COVER_TRAFFIC` | `batched_cover_sync_signs_and_verifies_idle_cover_padding` |
 | Direct envelope ingest | `POST /api/v1/circle/envelope` (P2P) | `src/main.rs`: `p2p_circle_envelope` | Served, but nothing in this repo calls it | Manual |
@@ -44,7 +44,7 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 | Tor bridges / pluggable transports | `HEARTH_TOR_BRIDGES`, `HEARTH_TOR_PT_OBFS4`, `HEARTH_TOR_PT_SNOWFLAKE` | `src/tor_auth.rs`: `build_tor_client_config_from_env`, `build_tor_client_config` | External `obfs4` / `snowflake` client binaries | `tor_client_config_parses_obfs4_bridge_lines` |
 | LAN off-grid sync (opt-in) | `HEARTH_LAN_SYNC=1`; UDP multicast `239.255.77.77:5354` | `src/lan.rs`: `LanBeacon`, `LanPeerCache`, `spawn_lan_listener`, `broadcast_lan_beacon`, `lan_post_json` | In-memory peer cache, 90 s TTL | `lan_beacon_records_only_other_peers_matching_blinded_tags` (cache only) |
 | At-rest vault | `HEARTH_PASSPHRASE` | `src/vault.rs`: `Vault`, `seal_bytes`, `open_bytes`, `seal_db_text`, `open_db_text`; `src/main.rs`: `get_or_create_identity` | `identity.key`, `mls_store.json`, `vault.salt`, `circle_messages.content` | `seal_open_roundtrip_and_wrong_passphrase_rejected`, `db_text_encryption_binds_envelope_aad_and_fails_closed`, `circle_messages_are_encrypted_at_rest_in_sqlite_when_vault_enabled` |
-| Web UI | `GET /`, `/assets/*` | `templates/index.html`, `src/main.rs`: `IndexTemplate`; `assets/app.js`: `refreshCircles`, `selectCircle`, `renderMessages` | Polls messages every 2.5 s, Circles every 5 s; `localStorage` keys `hearth_display_name`, `hearth_theme_mode`, `hearth_glitch_mode` | Manual |
+| Web UI | `GET /`, `/assets/*` | `templates/index.html`, `src/main.rs`: `IndexTemplate`; `assets/app.js`: `refreshCircles`, `selectCircle`, `renderMessages`, `updateMessageRow`, `syncBridgeSelect` | Polls messages every 2.5 s, Circles every 5 s; updates feed rows in place; `localStorage` keys `hearth_display_name`, `hearth_theme_mode`, `hearth_glitch_mode` | Manual |
 | Animated flyover background | `#hearth-flyover` canvas; `MODE` and `GLITCH` buttons | `assets/flyover_gl.js` (WebGL2), `assets/flyover.js` (Canvas 2D fallback) | `assets/sprites/`; `hearth-theme-change` event; `prefers-reduced-motion` | Manual |
 
 ## 3. Repository Layout
@@ -85,7 +85,7 @@ Created at runtime in the working directory, not in git: `chat.db`, `lantern.db`
 `README.md` documents these three commands. The repo has no CI workflows, `package.json`, Makefile, or lint/format config.
 
 ```bash
-# Unit + in-memory SQLite tests (27 test functions across 8 modules). No live Tor or browser coverage.
+# Unit + in-memory SQLite tests (28 test functions across 8 modules). No live Tor or browser coverage.
 cargo test
 
 # Build and run a full node. Needs network for Tor bootstrap; then open http://127.0.0.1:3000
@@ -110,6 +110,7 @@ cargo run -- --mode lantern
 - Run from the repo root: `assets/`, the databases, and key files all use paths relative to the working directory. Template edits need a rebuild; asset edits do not.
 - UI port 3000 is hardcoded, so two full nodes cannot run on one host without a code change.
 - **Schema changes belong in the `init_*_tables` functions** in `src/circles.rs`, `src/tor_auth.rs`, and `src/lantern.rs`. `src/db.rs` and `migrations/` are dead code.
+- **`renderMessages` keeps feed rows between refreshes**, matched by `data-envelope-id`. Never clear the feed or re-create or move an existing row there: that would restart media and lose selections. Put per-message changes in `updateMessageRow`, and write only when a value differs. `selectCircle` clears the rows when the Circle changes.
 - CSP is `script-src 'self'`: no inline scripts or CDNs. Render user content with `textContent`, as `assets/app.js` does.
 
 **Security invariants**
@@ -131,7 +132,7 @@ cargo run -- --mode lantern
 - **Lanterns can see the real `circle_id`.** The mailbox tag is blinded, but the pushed `CircleEnvelopeWire` includes `circle_id`, `epoch`, `kind`, and `parents`, and is stored as JSON. Message content stays encrypted. This contradicts the "never learns" comments in `src/lantern.rs` and `src/circles.rs`.
 - **Cover padding is only added when a Circle has no stored envelopes.** The worker passes the full local history on every tick, so `envelopes.is_empty()` is false after the first message or commit.
 - **Sync resends full history each tick**, against a 4 MiB P2P body limit (`MAX_P2P_BODY_BYTES`). Large Circles will eventually exceed it.
-- **`list_messages` returns the oldest 200 messages** (`ORDER BY rowid ASC LIMIT 200`), so later ones never reach the UI.
+- **`list_messages` returns only the newest 200 messages** (`MESSAGE_LIST_LIMIT`), oldest first, in the order this node stored them. Older ones stay in `chat.db`, but the UI cannot load them yet, and a row leaves the feed once 200 newer messages exist.
 - **Member lists do not converge.** Processing a remote commit updates the epoch but not `circle_members`. Existing members therefore do not record someone another member added, reject that person's sync requests, and do not mark remote evictions.
 - In dark mode, only inviters issue discovery keys, to their invitees. Nothing gives the inviter or other members a key for the invitee's onion, so direct Tor sync runs from invitee to inviter.
 - Eviction calls `revoke_peer_clients` by `peer_id` alone, so it removes that peer's Tor access for every Circle shared with this node.

@@ -38,6 +38,9 @@ const JOIN_RESP_SIG_DOMAIN: &[u8] = b"hearth-circle-join-resp-v1\0";
 const ENVELOPE_ID_DOMAIN: &[u8] = b"hearth-envelope-v1\0";
 const MLS_SIGNER_PUB_KEY_ID: &[u8] = b"hearth-local-mls-mldsa44-pk-v1";
 
+/// How many of a Circle's newest messages `list_messages` returns to the UI.
+const MESSAGE_LIST_LIMIT: i64 = 200;
+
 const PADDING_BUCKETS: [usize; 5] = [1024, 4096, 16384, 65536, 524_288];
 
 /// Derive a stable, transport-independent PeerId from an Ed25519 verifying key.
@@ -1852,18 +1855,21 @@ impl CircleEngine {
         .map_err(|e| format!("db list members failed: {e}"))
     }
 
+    /// The newest `MESSAGE_LIST_LIMIT` messages this node stored for the Circle, oldest first.
     pub async fn list_messages(
         &self,
         pool: &SqlitePool,
         circle_id: &str,
     ) -> Result<Vec<CircleMessageRecord>, String> {
         let mut rows: Vec<CircleMessageRecord> = sqlx::query_as(
-            "SELECT envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable FROM circle_messages WHERE circle_id = ? ORDER BY rowid ASC LIMIT 200",
+            "SELECT envelope_id, circle_id, author_peer_id, author_name, content, client_timestamp, epoch, shareable FROM circle_messages WHERE circle_id = ? ORDER BY rowid DESC LIMIT ?",
         )
         .bind(circle_id)
+        .bind(MESSAGE_LIST_LIMIT)
         .fetch_all(pool)
         .await
         .map_err(|e| format!("db list circle messages failed: {e}"))?;
+        rows.reverse();
 
         for row in &mut rows {
             row.content = self.open_message_from_db(&row.content, &row.envelope_id)?;
@@ -2398,6 +2404,45 @@ mod tests {
 
         // P1 does not expose the payload to the UI
         assert!(!serde_json::to_string(&received).unwrap().contains("payload"));
+    }
+
+    #[tokio::test]
+    async fn list_messages_returns_the_newest_messages_in_ascending_order() {
+        let db = mem_pool().await;
+        let vault = Arc::new(crate::vault::test_vault(Some("strong-vault-passphrase")));
+        let mut alice = CircleEngine::new(
+            ALICE_ONION.to_string(),
+            SigningKey::from_bytes(&[8; 32]),
+            None,
+            Some(vault),
+        )
+        .unwrap();
+        let busy = alice.create_circle(&db, "Busy", "Alice").await.unwrap().circle_id;
+        let quiet = alice.create_circle(&db, "Quiet", "Alice").await.unwrap().circle_id;
+
+        let limit = MESSAGE_LIST_LIMIT as usize;
+        let mut sent = Vec::new();
+        for i in 0..limit + 5 {
+            let text = format!("message {i}");
+            alice.send_message(&db, &busy, "Alice", &text, false).await.unwrap();
+            sent.push(text);
+            if i % 50 == 0 {
+                alice.send_message(&db, &quiet, "Alice", "elsewhere", false).await.unwrap();
+            }
+
+            // At the limit everything is listed; one past it, only the oldest drops out
+            if i + 1 == limit || i == limit {
+                let listed = alice.list_messages(&db, &busy).await.unwrap();
+                assert_eq!(listed.len(), limit);
+                assert_eq!(listed[0].content, sent[i + 1 - limit]);
+                assert_eq!(listed[limit - 1].content, sent[i]);
+            }
+        }
+
+        let listed = alice.list_messages(&db, &busy).await.unwrap();
+        let texts: Vec<_> = listed.into_iter().map(|m| m.content).collect();
+        assert_eq!(texts, sent[5..]);
+        assert_eq!(alice.list_messages(&db, &quiet).await.unwrap().len(), 5);
     }
 
     #[tokio::test]
