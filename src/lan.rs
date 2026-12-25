@@ -41,6 +41,8 @@ pub struct LanBeacon {
 #[derive(Default)]
 pub struct LanPeerCache {
     entries: HashMap<String, HashMap<SocketAddr, Instant>>,
+    /// Latest address for each `sender_tag`. Anyone on the network can claim a tag.
+    senders: HashMap<String, (SocketAddr, Instant)>,
 }
 
 impl LanPeerCache {
@@ -50,6 +52,10 @@ impl LanPeerCache {
         }
         let target = SocketAddr::new(src_ip, beacon.p2p_port);
         let now = Instant::now();
+        self.senders.retain(|_, (_, seen)| now.duration_since(*seen) <= LAN_PEER_TTL);
+        if beacon.sender_tag.len() == 32 && beacon.sender_tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.senders.insert(beacon.sender_tag.clone(), (target, now));
+        }
         for tag in &beacon.blinded_circle_tags {
             if tag.len() == 64 && tag.chars().all(|c| c.is_ascii_hexdigit()) {
                 self.entries
@@ -67,6 +73,12 @@ impl LanPeerCache {
         };
         map.retain(|_, seen| now.duration_since(*seen) <= LAN_PEER_TTL);
         map.keys().copied().collect()
+    }
+
+    /// Where the node with this [`derive_lan_sender_tag`] was last seen.
+    pub fn addr_for_sender(&self, sender_tag: &str) -> Option<SocketAddr> {
+        let (addr, seen) = self.senders.get(sender_tag)?;
+        (seen.elapsed() <= LAN_PEER_TTL).then_some(*addr)
     }
 }
 
@@ -188,7 +200,7 @@ mod tests {
             std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 22)),
             &LanBeacon {
                 version: 1,
-                sender_tag: bob_tag,
+                sender_tag: bob_tag.clone(),
                 p2p_port: 42000,
                 blinded_circle_tags: vec![blinded_circle.clone(), "invalid-short".into()],
             },
@@ -202,5 +214,7 @@ mod tests {
             )]
         );
         assert!(cache.peers_for_tag("invalid-short").is_empty());
+        assert_eq!(cache.addr_for_sender(&bob_tag), Some(peers[0]));
+        assert_eq!(cache.addr_for_sender(&my_tag), None);
     }
 }

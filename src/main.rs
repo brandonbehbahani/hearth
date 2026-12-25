@@ -3,8 +3,10 @@ mod bridges;
 mod circles;
 mod lan;
 mod lantern;
+mod peer_http;
 mod qr;
 mod tor_auth;
+mod transfer;
 mod upload;
 mod vault;
 
@@ -424,11 +426,26 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // --- Attachment Transfer Worker (separate task and Tor circuits, so text sync never waits) ---
+    let transfers = transfer::Transfers::new(
+        app_state.pool.clone(),
+        Some(vault.clone()),
+        app_state.circle_engine.clone(),
+        transfer::TransferConfig::from_env(std::time::Duration::from_secs(interval_secs)),
+    );
+    transfers.spawn_worker(Arc::new(peer_http::NetTransport::new(
+        &app_state.tor_client,
+        lan_enabled.then(|| lan_cache.clone()),
+    )));
+
     // Isolated P2P Protocol Router (Tor-facing / optional LAN-facing ONLY)
-    let p2p_app = p2p_router(P2pState {
-        pool: app_state.pool.clone(),
-        circle_engine: app_state.circle_engine.clone(),
-    });
+    let p2p_app = p2p_router(
+        P2pState {
+            pool: app_state.pool.clone(),
+            circle_engine: app_state.circle_engine.clone(),
+        },
+        transfers,
+    );
 
     // Local-only Web UI Router (127.0.0.1:3000) — NEVER exposed to Tor or LAN
     let ui_app = Router::new()
@@ -506,11 +523,12 @@ struct P2pState {
     circle_engine: Arc<tokio::sync::Mutex<circles::CircleEngine>>,
 }
 
-fn p2p_router(state: P2pState) -> Router {
+fn p2p_router(state: P2pState, transfers: transfer::Transfers) -> Router {
     Router::new()
         .route("/api/v1/circle/join", post(p2p_circle_join))
         .route("/api/v1/circle/envelope", post(p2p_circle_envelope))
         .route("/api/v1/circle/sync", post(p2p_circle_sync))
+        .merge(transfer::router(transfers))
         .layer(DefaultBodyLimit::max(MAX_P2P_BODY_BYTES))
         .with_state(state)
 }

@@ -112,9 +112,9 @@ Goal: a member can share a short video in a Circle, and others can play it in th
   - Verify: design and Brandon's decision recorded in the PR.
   - Done 2026-12-25: `docs/design/media-sharing.md`, approved by Brandon with all recommended defaults.
   - The manifest and sending parts are built (engine only, no route): `AttachmentManifest`, `store_upload`, and `CircleEngine::send_attachment`. Evidence is under V4.
-- [ ] **V2. Decide how chunks travel in dark mode.** Direct Tor sync currently runs only from invitee to inviter, so a pull-only design cannot deliver an invitee's video to the inviter, and two invitees can only exchange chunks through a shared peer. The design needs push, pull, and store-and-forward, or M13 first.
+- [x] **V2. Decide how chunks travel in dark mode.** Direct Tor sync currently runs only from invitee to inviter, so a pull-only design cannot deliver an invitee's video to the inviter, and two invitees can only exchange chunks through a shared peer. The design needs push, pull, and store-and-forward, or M13 first.
   - Verify: design covers inviter → invitee, invitee → inviter, and invitee → invitee.
-  - Drafted in `docs/design/media-sharing.md` §6 (pending approval).
+  - Done 2026-12-25: `docs/design/media-sharing.md` §6, approved by Brandon: pull, push, and store-and-forward through members, without waiting for M13. Implemented in V6, which tests all three directions. Differences from the design are listed at the top of §6.
 - [ ] **V3. Document the privacy costs.** Large transfers are visible as traffic bursts despite padding and cover traffic. Video files can contain location and device metadata. Eviction cannot revoke a file key already received.
   - Verify: covered in the V1 design, with matching warning text in the UI.
   - Drafted in `docs/design/media-sharing.md` §13 (pending approval). The UI text does not exist yet.
@@ -133,13 +133,19 @@ Goal: a member can share a short video in a Circle, and others can play it in th
 
 **Transfer** — Needs: M3, V1, V2, V4, V5 (the approved design needs M3 before release, not before development)
 
-- [ ] **V6. Add chunk transfer endpoints to `p2p_app`** *(new)*. Requests must be signed like `CircleBatchSyncRequest`, come from an active member, and concern an attachment in that Circle.
+- [x] **V6. Add chunk transfer endpoints to `p2p_app`.** Requests must be signed like `CircleBatchSyncRequest`, come from an active member, and concern an attachment in that Circle.
   - Each request stays under `MAX_P2P_BODY_BYTES`. Transfers resume from missing chunks, and every chunk is checked against the manifest hash before storage.
   - `tor_post_json` and `lan_post_json` read whole text responses with no size cap, so either base64-encode chunks or add a size-capped binary helper.
   - Do not hold the `circle_engine` lock during network transfers.
   - Verify: `cargo test`, with new tests for non-member, evicted member, wrong Circle, corrupt chunk, oversize, and resume.
-- [ ] **V7. Decide on Lantern support for attachments.** Proposed for v1: do not relay video through Lanterns, and show "waiting for a member who has this file". If they are supported later, use a separate quota so video cannot crowd out messages.
+  - Done 2026-12-25 on `feat/media-sharing-design-p1` (not committed yet): `wants`, `pull`, and `push` under `/api/v1/circle/attachment/`, and a worker with its own Tor circuits, in `src/transfer.rs`. `src/peer_http.rs` has the size-capped HTTP client. `POST /circles/:id/attachments/:manifest_envelope_id/download` queues a download, with the same guard as upload.
+  - Membership comes from `MlsGroup::members()`, so evictions and additions by any member count (M2).
+  - Limits: 2 transfers at once, 1 per peer; 3 bad chunks from a peer end its use for that file; relay cap 256 MiB per node and 24 h, off with `HEARTH_ATTACHMENT_RELAY=0`.
+  - Evidence: 22 tests in `src/transfer/tests.rs`, 3 in `src/peer_http.rs`, and 1 in `src/upload.rs`. They cover all three directions, a chain of four inviters, eviction and addition by a third node, wrong Circle, corrupt and unrequested chunks, oversize, stale and replayed requests, resume, and the relay rules. With checks removed one group at a time in a scratch copy, the matching tests failed.
+  - Not tested: two real nodes (V12, blocked by M20), LAN, or memory use during a transfer.
+- [x] **V7. Decide on Lantern support for attachments.** Proposed for v1: do not relay video through Lanterns, and show "waiting for a member who has this file". If they are supported later, use a separate quota so video cannot crowd out messages.
   - Verify: the existing `zero_knowledge_lantern_relays_offline_pq_messages_and_blocks_unauthorized_tokens` test still passes.
+  - Done 2026-12-25: approved by Brandon, no Lantern relay in v1. Lanterns receive only `circle_envelopes`, which never hold chunks; `invitees_exchange_a_file_through_their_inviter` checks this, and the Lantern test passes. The "waiting for a member" text belongs to V10.
 
 **UI and playback**
 
@@ -236,6 +242,11 @@ All fixes below are proposals. "Blocks" marks tasks that feature work depends on
   - Evidence: `rejoining_a_circle_keeps_history_and_verified_members` fails on the old code (all rows gone) and passes now. `rejoining_clears_verified_when_a_members_key_changed` also passes. `cargo test`: 27 passed, 0 failed. On `feat/media-sharing-design-p1` (PR #4).
   - Side effect: member rows missing from the join response now survive a re-join, where the cascade used to delete them. See M2.
 
+- [ ] **M20. Move `tor_post_json` onto `post_capped`. (Blocks joining and all text sync over Tor.)** Found 2026-12-25. `tor_post_json` has two faults. It never calls `flush()`, and arti holds back the last partial cell until then, so the peer waits for the rest of the request and the call hangs with no timeout. It also reads to the end of the stream, which arti reports as an error when the peer closes with reason `MISC`, as our own onion service does.
+  - Proposed: send through `post_capped` in `src/peer_http.rs`, which flushes, stops at `Content-Length`, and adds a size limit and deadline. Attachments depend on this, because manifests travel by text sync.
+  - Evidence: against a real onion service, in a scratch copy, 100-byte and 5,000-byte requests both timed out after 25 s with the current code. With only a flush added, both failed with "END cell with reason MISC". With `post_capped`, both succeeded.
+  - Verify: join and exchange messages between two real nodes.
+
 **Privacy and security**
 
 - [ ] **M6. Restore cover padding for Circles with history.** `sign_batch_sync_request` pads only when `envelopes` is empty, but the worker passes full history. M3 may resolve this, so do it afterward.
@@ -248,7 +259,7 @@ All fixes below are proposals. "Blocks" marks tasks that feature work depends on
   - Verify: extend `authorize_bind_and_revoke_persists_in_sqlite` with a peer in two Circles.
 - [ ] **M10. Cover the join response's member list with its signature.** `CircleJoinResponse::canonical_bytes` omits `members`, which `complete_join` stores as received. Proposed: check each entry against the MLS group's credentials, which avoids a wire format change.
   - Verify: new test that a join response with an altered member key is rejected.
-- [ ] **M11. Consider `Host` and `Origin` checks on the UI router.** It has no authentication and `security_headers` checks neither, which leaves DNS rebinding as a possible risk. Only the upload route (V8) checks them so far; see `check_local_ui_request` in `src/upload.rs`.
+- [ ] **M11. Consider `Host` and `Origin` checks on the UI router.** It has no authentication and `security_headers` checks neither, which leaves DNS rebinding as a possible risk. Only the attachment upload and download routes check them so far; see `check_local_ui_request` in `src/upload.rs`.
   - Verify: new tests that local requests pass and foreign `Host`/`Origin` values are rejected.
 - [ ] **M12. Ignore vault temp files.** `write_secret_file` stages to `identity.tmp` and `mls_store.tmp`, which `.gitignore` does not cover.
   - Verify: `git check-ignore identity.tmp mls_store.tmp` prints both names.
@@ -280,3 +291,4 @@ All fixes below are proposals. "Blocks" marks tasks that feature work depends on
 | 2026-12-25 | V4 and V5 (attachment storage and at-rest sealing) | `feat/media-sharing-design-p1`, PR #4 | `cargo build`: OK (1 existing warning). `cargo test`: 47 passed, 0 failed, 0 ignored (28 existing, 19 new, shared with the next row). `cargo clippy --all-targets`: the same 4 existing warnings. Not run: `cargo run` / live Tor | New module `src/attachments.rs`. Uploads left unfinished are deleted at startup. |
 | 2026-12-25 | Attachment manifest and sending (design §3; engine only) | `feat/media-sharing-design-p1`, PR #4 | Same run as above. Two in-process engines exchange a manifest and its chunks, and the file hash matches. Not run: two real nodes, or a 100 MiB file (limits are tested with small values and a size check) | No HTTP route, transfer, or UI yet. Until V8, nothing outside tests sends an attachment. |
 | 2026-12-25 | V8 (upload route) | `feat/media-sharing-design-p1`, PR #4 | `cargo build`: OK (1 existing warning). `cargo test`: 56 passed, 0 failed, 0 ignored (47 existing, 9 new). `cargo clippy --all-targets`: the same 4 existing warnings. Live node over Tor, debug build, `curl`: 403 for a missing header, foreign or `null` `Origin`, and foreign `Host`; 404 on the P2P port; 200 for 5 MB (1 s) and exactly 100 MiB (20 s); 413 for one byte more, and for 115 MB with and without a declared length; a disconnect removed its 11 stored chunks. Peak memory rose from 77 to 93 MB. A 3 MB JSON message still gets 413. Not run: a browser, two real nodes, a live 507, or live with `HEARTH_PASSPHRASE` | P2P handlers now take a small `P2pState`, so tests can build the P2P router without Tor. New dev-dependency `tower` (already in `Cargo.lock`). |
+| 2026-12-25 | V2, V6, V7 (chunk transfer between members) | `feat/media-sharing-design-p1`, PR #4 (not committed) | `cargo build`: OK (1 existing warning). `cargo test`: 82 passed, 0 failed, 0 ignored (56 existing, 26 new). `cargo clippy --all-targets`: the same 4 existing warnings. Over real Tor, in a scratch copy: the new HTTP client sent 525,000 bytes to an onion service and got the same bytes back, in 3.5 s once connected. Live node over Tor, one node, `curl`: the download route returns 409 for an own file and 403 without its header; on the P2P port, malformed wants get 400, a non-member's pull 403, an oversize push 413, and the download route 404. Not run: two real nodes, LAN, or a transfer of the largest file | Found M20: `tor_post_json` fails over Tor. Not fixed here, as it is outside this task. |

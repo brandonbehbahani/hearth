@@ -7,10 +7,8 @@
 //!
 //! To send a file, call [`store_upload`] and then `CircleEngine::send_attachment`. Only the second
 //! call needs the engine, so its lock is never held while a file is being read.
-
-// Transfer and playback routes (V6, V9) are not built yet, so outside tests only uploading and
-// storing received manifests are used.
-#![cfg_attr(not(test), allow(dead_code))]
+//!
+//! `src/transfer.rs` moves chunks between members, using the storage functions here.
 
 use base64::prelude::*;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -31,13 +29,24 @@ pub const ATTACHMENT_PAYLOAD_TYPE: &str = "attachment/v1";
 pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// Default limit on attachment data kept for one Circle.
 pub const CIRCLE_STORAGE_CAP_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default limit on chunks held for other members, over all Circles.
+pub const RELAY_STORAGE_CAP_BYTES: u64 = 256 * 1024 * 1024;
+/// How long relay chunks are kept after the last want for them.
+pub const RELAY_TTL_SECS: i64 = 24 * 60 * 60;
+/// Relay entries wanted this recently are not removed to make room for another one. Otherwise,
+/// members wanting more than fits would keep displacing each other's files and none would finish.
+const RELAY_BUSY_SECS: i64 = 10 * 60;
+/// A download that has received nothing for this long is given up.
+const UNAVAILABLE_AFTER_SECS: i64 = 24 * 60 * 60;
+/// How many times a want may be passed on from member to member.
+pub const MAX_RELAY_HOPS: u8 = 4;
 
 /// Chunk size for files up to 64 KiB.
 const SMALL_CHUNK_BYTES: u32 = 64 * 1024;
-const LARGE_CHUNK_BYTES: u32 = 512 * 1024;
+pub const LARGE_CHUNK_BYTES: u32 = 512 * 1024;
 
 const CIPHER_NAME: &str = "chacha20poly1305";
-const TAG_LEN: usize = 16;
+pub const TAG_LEN: usize = 16;
 const HASH_LEN: usize = 32;
 /// Most bytes one stored chunk can take beyond its chunk size.
 const STORED_CHUNK_OVERHEAD: i64 = (TAG_LEN + DB_BLOB_OVERHEAD) as i64;
@@ -165,20 +174,25 @@ impl AttachmentManifest {
             .map_err(|_| "invalid attachment hash list")
     }
 
-    /// Check an encrypted chunk against the manifest. Works without decrypting it.
-    pub fn verify_chunk(&self, index: u32, encrypted: &[u8]) -> Result<(), &'static str> {
+    /// The expected BLAKE3 hash of an encrypted chunk.
+    pub fn chunk_hash(&self, index: u32) -> Result<[u8; HASH_LEN], &'static str> {
         if index >= self.chunk_count {
             return Err("attachment chunk index out of range");
         }
+        self.hashes()?
+            .chunks_exact(HASH_LEN)
+            .nth(index as usize)
+            .and_then(|hash| hash.try_into().ok())
+            .ok_or("attachment hash list has the wrong length")
+    }
+
+    /// Check an encrypted chunk against the manifest. Works without decrypting it.
+    pub fn verify_chunk(&self, index: u32, encrypted: &[u8]) -> Result<(), &'static str> {
+        let expected = self.chunk_hash(index)?;
         if encrypted.len() != self.chunk_size as usize + TAG_LEN {
             return Err("attachment chunk has the wrong length");
         }
-        let hashes = self.hashes()?;
-        let expected = hashes
-            .chunks_exact(HASH_LEN)
-            .nth(index as usize)
-            .ok_or("attachment hash list has the wrong length")?;
-        if blake3::hash(encrypted).as_bytes() != expected {
+        if *blake3::hash(encrypted).as_bytes() != expected {
             return Err("attachment chunk hash mismatch");
         }
         Ok(())
@@ -348,8 +362,9 @@ fn seal_manifest(vault: Option<&Vault>, manifest: &AttachmentManifest) -> Result
 
 // --- Storage ---
 
-#[derive(sqlx::Type, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(sqlx::Type, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[sqlx(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 pub enum TransferState {
     /// A local upload whose manifest has not been sent. Deleted at startup.
     Uploading,
@@ -385,6 +400,8 @@ pub struct StoredAttachment {
     pub local_id: i64,
     pub circle_id: String,
     pub manifest_envelope_id: String,
+    // The attachment list in the UI (V10) will show it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub author_peer_id: String,
     pub state: TransferState,
     pub purpose: Purpose,
@@ -468,6 +485,8 @@ pub async fn get_attachment(
 }
 
 /// Remove this node's chunks but keep the manifest, so the file can be downloaded again.
+// The delete route (V11) will use it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn delete_attachment_data(pool: &SqlitePool, local_id: i64) -> Result<(), String> {
     let err = |e| format!("db delete attachment failed: {e}");
     let mut tx = pool.begin().await.map_err(err)?;
@@ -490,6 +509,7 @@ pub async fn delete_attachment_data(pool: &SqlitePool, local_id: i64) -> Result<
 }
 
 /// Remove an attachment entirely, manifest and chunks. A received manifest cannot be recovered.
+#[cfg(test)]
 pub async fn delete_attachment(pool: &SqlitePool, local_id: i64) -> Result<(), String> {
     sqlx::query("DELETE FROM circle_attachments WHERE local_id = ?")
         .bind(local_id)
@@ -500,7 +520,8 @@ pub async fn delete_attachment(pool: &SqlitePool, local_id: i64) -> Result<(), S
 }
 
 /// Store a chunk received from another member, after checking it against the manifest. Refused
-/// unless a download is open, which also means its space is already reserved under the cap.
+/// unless a download is open, which also means its space is already reserved under a cap: the
+/// Circle's by [`reserve_download`], or the relay cap by [`admit_relay`].
 pub async fn store_received_chunk(
     pool: &SqlitePool,
     vault: Option<&Vault>,
@@ -510,23 +531,35 @@ pub async fn store_received_chunk(
 ) -> Result<(), String> {
     att.manifest.verify_chunk(index, encrypted)?;
     let sealed = seal(vault, &att.manifest.attachment_id, index, encrypted)?;
+    let err = |e| format!("db insert attachment chunk failed: {e}");
+    let mut tx = pool.begin().await.map_err(err)?;
     let stored = sqlx::query(
         "INSERT INTO circle_attachment_chunks (local_id, chunk_index, data)
          SELECT ?1, ?2, ?3 WHERE EXISTS (
              SELECT 1 FROM circle_attachments
-             WHERE local_id = ?1 AND state IN ('queued', 'downloading', 'paused'))
+             WHERE local_id = ?1 AND state IN ('queued', 'downloading', 'paused')
+                 AND NOT (purpose = 'relay' AND state = 'queued'))
          ON CONFLICT(local_id, chunk_index) DO UPDATE SET data = excluded.data",
     )
     .bind(att.local_id)
     .bind(index)
     .bind(sealed)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
-    .map_err(|e| format!("db insert attachment chunk failed: {e}"))?;
+    .map_err(err)?;
     if stored.rows_affected() == 0 {
         return Err("no download is open for this attachment".into());
     }
-    Ok(())
+    sqlx::query(
+        "UPDATE circle_attachments
+         SET state = CASE state WHEN 'queued' THEN 'downloading' ELSE state END, updated_at = unixepoch()
+         WHERE local_id = ?",
+    )
+    .bind(att.local_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(err)?;
+    tx.commit().await.map_err(err)
 }
 
 /// The encrypted chunk as it travels between members, or `None` if this node does not have it.
@@ -550,6 +583,8 @@ pub async fn read_chunk(
 }
 
 /// One chunk of the original file. Reads and decrypts only that chunk.
+// Playback (V9) will use it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn read_plain_chunk(
     pool: &SqlitePool,
     vault: Option<&Vault>,
@@ -562,19 +597,140 @@ pub async fn read_plain_chunk(
     Ok(att.manifest.decrypt_chunk(&att.circle_id, index, &encrypted)?)
 }
 
+/// Why [`verify_file`] failed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VerifyError {
+    /// Every chunk matches the manifest, but the manifest is wrong. Downloading again won't help.
+    Corrupt(&'static str),
+    /// A chunk is missing or could not be read from the database.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Corrupt(e) => f.write_str(e),
+            Self::Unreadable(e) => f.write_str(e),
+        }
+    }
+}
+
 /// Check the assembled file against `file_hash`, one chunk at a time.
 pub async fn verify_file(
     pool: &SqlitePool,
     vault: Option<&Vault>,
     att: &StoredAttachment,
-) -> Result<(), String> {
+) -> Result<(), VerifyError> {
     let mut hasher = blake3::Hasher::new();
     for index in 0..att.manifest.chunk_count {
-        hasher.update(&read_plain_chunk(pool, vault, att, index).await?);
+        let encrypted = read_chunk(pool, vault, att, index)
+            .await
+            .and_then(|chunk| chunk.ok_or_else(|| "attachment chunk is missing".into()))
+            .map_err(VerifyError::Unreadable)?;
+        // Checked when it was stored, so a difference now means the database changed
+        att.manifest
+            .verify_chunk(index, &encrypted)
+            .map_err(|e| VerifyError::Unreadable(e.into()))?;
+        let plain = att
+            .manifest
+            .decrypt_chunk(&att.circle_id, index, &encrypted)
+            .map_err(VerifyError::Corrupt)?;
+        hasher.update(&plain);
     }
     if hex::encode(hasher.finalize().as_bytes()) != att.manifest.file_hash {
-        return Err("attachment file hash mismatch".into());
+        return Err(VerifyError::Corrupt("attachment file hash mismatch"));
     }
+    Ok(())
+}
+
+/// Verify a download whose chunks have all arrived, and mark it ready. If the file does not match
+/// its manifest, mark it failed and delete the chunks. Returns whether the file is ready.
+pub async fn finish_download(
+    pool: &SqlitePool,
+    vault: Option<&Vault>,
+    att: &StoredAttachment,
+) -> Result<bool, String> {
+    if !missing_chunks(pool, att).await?.is_empty() {
+        return Ok(false);
+    }
+    let err = |e| format!("db finish attachment failed: {e}");
+    match verify_file(pool, vault, att).await {
+        Ok(()) => {
+            let updated = sqlx::query(
+                "UPDATE circle_attachments SET state = 'ready', updated_at = unixepoch()
+                 WHERE local_id = ? AND state IN ('queued', 'downloading')",
+            )
+            .bind(att.local_id)
+            .execute(pool)
+            .await
+            .map_err(err)?;
+            Ok(updated.rows_affected() == 1)
+        }
+        Err(VerifyError::Corrupt(reason)) => {
+            tracing::warn!("attachment {} failed: {reason}", att.manifest_envelope_id);
+            let mut tx = pool.begin().await.map_err(err)?;
+            let failed = sqlx::query(
+                "UPDATE circle_attachments SET state = 'failed', updated_at = unixepoch(),
+                     purpose = CASE purpose WHEN 'relay' THEN 'none' ELSE purpose END
+                 WHERE local_id = ? AND state IN ('queued', 'downloading')",
+            )
+            .bind(att.local_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+            if failed.rows_affected() == 1 {
+                for table in ["circle_attachment_chunks", "circle_attachment_relay_wants"] {
+                    sqlx::query(&format!("DELETE FROM {table} WHERE local_id = ?"))
+                        .bind(att.local_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(err)?;
+                }
+            }
+            tx.commit().await.map_err(err)?;
+            Ok(false)
+        }
+        // Deleted meanwhile, or a database problem; the next round tries again
+        Err(VerifyError::Unreadable(reason)) => Err(reason),
+    }
+}
+
+/// `(circle_id, manifest_envelope_id)` of open downloads that have every chunk. Left behind if
+/// the node stopped between storing the last chunk and verifying the file.
+pub async fn unfinished_downloads(pool: &SqlitePool) -> Result<Vec<(String, String)>, String> {
+    sqlx::query_as(
+        "SELECT circle_id, manifest_envelope_id FROM circle_attachments a
+         WHERE state IN ('queued', 'downloading') AND manifest_envelope_id IS NOT NULL
+             AND chunk_count = (SELECT COUNT(*) FROM circle_attachment_chunks c WHERE c.local_id = a.local_id)",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("db list unfinished attachments failed: {e}"))
+}
+
+/// Give up on downloads that have received nothing for a day, which also frees their reserved
+/// space. The user can queue them again; chunks already here are kept.
+pub async fn expire_stalled_downloads(pool: &SqlitePool, now: i64) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE circle_attachments SET state = 'unavailable'
+         WHERE purpose = 'wanted' AND state IN ('queued', 'downloading') AND updated_at < ?",
+    )
+    .bind(now - UNAVAILABLE_AFTER_SECS)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("db expire attachments failed: {e}"))?;
+    Ok(())
+}
+
+/// Restart the clock of open downloads. Call at startup, so that time spent switched off does not
+/// count as nobody having the file.
+pub async fn touch_open_downloads(pool: &SqlitePool) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE circle_attachments SET updated_at = unixepoch() WHERE state IN ('queued', 'downloading')",
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| format!("db update attachments failed: {e}"))?;
     Ok(())
 }
 
@@ -618,6 +774,8 @@ fn usage_sql() -> (String, String) {
     (stored.to_string(), reserved)
 }
 
+// The storage display (V11) will use it. The caps are enforced in SQL.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn circle_usage(pool: &SqlitePool, circle_id: &str) -> Result<CircleUsage, String> {
     let (stored, reserved) = usage_sql();
     sqlx::query_as(&format!("SELECT {stored} AS stored, {reserved} AS reserved"))
@@ -675,50 +833,347 @@ impl AttachmentLimits {
     }
 }
 
+/// Why a download could not be queued.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DownloadError {
+    NotFound,
+    /// Already downloaded, in progress, or paused.
+    AlreadyOpen,
+    /// The Circle's storage cap is reached.
+    StorageFull(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("attachment not found"),
+            Self::AlreadyOpen => f.write_str("this attachment is already downloaded or in progress"),
+            Self::StorageFull(e) | Self::Internal(e) => f.write_str(e),
+        }
+    }
+}
+
 /// Queue a download the user asked for and reserve its space, or fail if the missing chunks would
 /// not fit under the Circle's cap. The check and the change are one statement, so two downloads
-/// cannot both claim the last of the space.
+/// cannot both claim the last of the space. The transfer worker does the rest.
+///
+/// A file held for another member becomes the user's own: its chunks then count against the
+/// Circle's cap instead of the relay cap, and no longer expire.
 pub async fn reserve_download(
     pool: &SqlitePool,
     att: &StoredAttachment,
     limits: &AttachmentLimits,
-) -> Result<(), String> {
+) -> Result<(), DownloadError> {
     let (stored, reserved) = usage_sql();
-    let missing = missing_chunks(pool, att).await?.len() as i64;
-    let needed = missing * (i64::from(att.manifest.chunk_size) + STORED_CHUNK_OVERHEAD);
     let updated = sqlx::query(&format!(
         "UPDATE circle_attachments SET state = 'queued', purpose = 'wanted', updated_at = unixepoch()
          WHERE circle_id = ?1 AND local_id = ?2
-             AND state IN ('remote', 'failed', 'unavailable', 'deleted')
-             AND {stored} + {reserved} + ?3 <= ?4"
+             AND (state IN ('remote', 'failed', 'unavailable', 'deleted') OR purpose = 'relay')
+             AND {stored} + {reserved} + (chunk_size + {STORED_CHUNK_OVERHEAD}) * (chunk_count - CASE
+                 WHEN purpose = 'relay' THEN 0
+                 ELSE (SELECT COUNT(*) FROM circle_attachment_chunks c WHERE c.local_id = ?2) END) <= ?3"
     ))
     .bind(&att.circle_id)
     .bind(att.local_id)
-    .bind(needed)
     .bind(limits.cap_sql_value())
     .execute(pool)
     .await
-    .map_err(|e| format!("db queue attachment failed: {e}"))?;
+    .map_err(|e| DownloadError::Internal(format!("db queue attachment failed: {e}")))?;
     if updated.rows_affected() == 1 {
         return Ok(());
     }
 
-    let state: Option<TransferState> =
-        sqlx::query_scalar("SELECT state FROM circle_attachments WHERE local_id = ?")
+    let row: Option<(TransferState, Purpose)> =
+        sqlx::query_as("SELECT state, purpose FROM circle_attachments WHERE local_id = ?")
             .bind(att.local_id)
             .fetch_optional(pool)
             .await
-            .map_err(|e| format!("db read attachment failed: {e}"))?;
-    match state {
-        Some(
+            .map_err(|e| DownloadError::Internal(format!("db read attachment failed: {e}")))?;
+    match row {
+        None => Err(DownloadError::NotFound),
+        Some((
             TransferState::Remote
             | TransferState::Failed
             | TransferState::Unavailable
             | TransferState::Deleted,
-        ) => Err(limits.cap_error()),
-        Some(_) => Err("this attachment is already downloaded or in progress".into()),
-        None => Err("attachment not found".into()),
+            _,
+        ))
+        | Some((_, Purpose::Relay)) => Err(DownloadError::StorageFull(limits.cap_error())),
+        Some(_) => Err(DownloadError::AlreadyOpen),
     }
+}
+
+// --- Holding chunks for other members ---
+//
+// A relay entry is an attachment with purpose 'relay' and one row in circle_attachment_relay_wants
+// for each neighbour that asked for it. It starts as 'queued', which takes no space, and becomes
+// 'downloading' when `admit_relay` reserves room for the whole file.
+
+/// Record that `peer_id` wants a file this node does not have, so that it is fetched for them.
+/// `hops_left` is as received; 0 means the peer no longer needs it from us. Does nothing for a
+/// file the user sent or asked for. Returns whether the want was recorded.
+pub async fn record_relay_want(
+    pool: &SqlitePool,
+    local_id: i64,
+    peer_id: &str,
+    hops_left: u8,
+    now: i64,
+) -> Result<bool, String> {
+    let err = |e| format!("db record relay want failed: {e}");
+    if hops_left == 0 {
+        let removed = sqlx::query(
+            "DELETE FROM circle_attachment_relay_wants WHERE local_id = ? AND peer_id = ?",
+        )
+        .bind(local_id)
+        .bind(peer_id)
+        .execute(pool)
+        .await
+        .map_err(err)?;
+        if removed.rows_affected() > 0 {
+            drop_unwanted_relays(pool).await?;
+        }
+        return Ok(false);
+    }
+
+    let mut tx = pool.begin().await.map_err(err)?;
+    sqlx::query(
+        "UPDATE circle_attachments SET state = 'queued', purpose = 'relay', updated_at = ?2
+         WHERE local_id = ?1 AND purpose = 'none' AND state IN ('remote', 'deleted')",
+    )
+    .bind(local_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(err)?;
+    let recorded = sqlx::query(
+        "INSERT INTO circle_attachment_relay_wants (local_id, peer_id, hops_left, last_wanted_at)
+         SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (
+             SELECT 1 FROM circle_attachments WHERE local_id = ?1 AND purpose = 'relay')
+         ON CONFLICT(local_id, peer_id) DO UPDATE SET
+             hops_left = excluded.hops_left, last_wanted_at = excluded.last_wanted_at",
+    )
+    .bind(local_id)
+    .bind(peer_id)
+    .bind(hops_left.min(MAX_RELAY_HOPS))
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(err)?;
+    tx.commit().await.map_err(err)?;
+    Ok(recorded.rows_affected() == 1)
+}
+
+/// Delete the chunks of relay entries nobody has wanted for [`RELAY_TTL_SECS`].
+pub async fn expire_relays(pool: &SqlitePool, now: i64) -> Result<(), String> {
+    sqlx::query("DELETE FROM circle_attachment_relay_wants WHERE last_wanted_at < ?")
+        .bind(now - RELAY_TTL_SECS)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db expire relay wants failed: {e}"))?;
+    drop_unwanted_relays(pool).await
+}
+
+/// Delete everything held for other members, for when the operator turns relaying off.
+pub async fn delete_all_relays(pool: &SqlitePool) -> Result<(), String> {
+    sqlx::query("DELETE FROM circle_attachment_relay_wants")
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db delete relay wants failed: {e}"))?;
+    drop_unwanted_relays(pool).await
+}
+
+/// End relay entries without a want. The manifest stays, so the entry can be opened again.
+async fn drop_unwanted_relays(pool: &SqlitePool) -> Result<(), String> {
+    const UNWANTED: &str = "purpose = 'relay' AND NOT EXISTS (
+        SELECT 1 FROM circle_attachment_relay_wants w WHERE w.local_id = circle_attachments.local_id)";
+    let err = |e| format!("db delete relay attachments failed: {e}");
+    let mut tx = pool.begin().await.map_err(err)?;
+    sqlx::query(&format!(
+        "DELETE FROM circle_attachment_chunks WHERE local_id IN (
+             SELECT local_id FROM circle_attachments WHERE {UNWANTED})"
+    ))
+    .execute(&mut *tx)
+    .await
+    .map_err(err)?;
+    sqlx::query(&format!(
+        "UPDATE circle_attachments SET state = 'remote', purpose = 'none', updated_at = unixepoch()
+         WHERE {UNWANTED}"
+    ))
+    .execute(&mut *tx)
+    .await
+    .map_err(err)?;
+    tx.commit().await.map_err(err)
+}
+
+/// Bytes reserved for admitted relay entries other than `?1`.
+fn relay_reserved_sql() -> String {
+    format!(
+        "(SELECT COALESCE(SUM((r.chunk_size + {STORED_CHUNK_OVERHEAD}) * r.chunk_count), 0)
+          FROM circle_attachments r
+          WHERE r.purpose = 'relay' AND r.state <> 'queued' AND r.local_id <> ?1)"
+    )
+}
+
+/// Admitted relay entries other than `?1` that nobody has wanted since `?2`, oldest first.
+const IDLE_RELAYS_SQL: &str = "SELECT a.local_id FROM circle_attachments a
+     JOIN circle_attachment_relay_wants w ON w.local_id = a.local_id
+     WHERE a.purpose = 'relay' AND a.state <> 'queued' AND a.local_id <> ?1
+     GROUP BY a.local_id HAVING MAX(w.last_wanted_at) < ?2
+     ORDER BY MAX(w.last_wanted_at), a.local_id";
+
+fn stored_size(att: &StoredAttachment) -> i64 {
+    (i64::from(att.manifest.chunk_size) + STORED_CHUNK_OVERHEAD) * i64::from(att.manifest.chunk_count)
+}
+
+/// Whether [`admit_relay`] would find room for this entry. Reserves and removes nothing.
+pub async fn relay_has_room(
+    pool: &SqlitePool,
+    att: &StoredAttachment,
+    cap_bytes: u64,
+    now: i64,
+) -> Result<bool, String> {
+    let busy: i64 = sqlx::query_scalar(&format!(
+        "SELECT COALESCE(SUM((chunk_size + {STORED_CHUNK_OVERHEAD}) * chunk_count), 0)
+         FROM circle_attachments
+         WHERE purpose = 'relay' AND state <> 'queued' AND local_id <> ?1
+             AND local_id NOT IN ({IDLE_RELAYS_SQL})"
+    ))
+    .bind(att.local_id)
+    .bind(now - RELAY_BUSY_SECS)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("db read relay usage failed: {e}"))?;
+    Ok(busy + stored_size(att) <= i64::try_from(cap_bytes).unwrap_or(i64::MAX))
+}
+
+/// Reserve room for a relay entry before its first chunk is stored, removing idle entries if
+/// needed, oldest first. Files the user sent or asked for are never touched. Returns `false` if
+/// the entry is not open or does not fit.
+pub async fn admit_relay(
+    pool: &SqlitePool,
+    att: &StoredAttachment,
+    cap_bytes: u64,
+    now: i64,
+) -> Result<bool, String> {
+    let err = |e| format!("db admit relay attachment failed: {e}");
+    let cap = i64::try_from(cap_bytes).unwrap_or(i64::MAX);
+    let reserved = relay_reserved_sql();
+    loop {
+        let admitted = sqlx::query(&format!(
+            "UPDATE circle_attachments SET state = 'downloading', updated_at = ?2
+             WHERE local_id = ?1 AND purpose = 'relay'
+                 AND (state = 'downloading' OR (state = 'queued' AND {reserved} + ?3 <= ?4))"
+        ))
+        .bind(att.local_id)
+        .bind(now)
+        .bind(stored_size(att))
+        .bind(cap)
+        .execute(pool)
+        .await
+        .map_err(err)?;
+        if admitted.rows_affected() == 1 {
+            return Ok(true);
+        }
+        let open: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM circle_attachments
+                 WHERE local_id = ? AND purpose = 'relay' AND state = 'queued')",
+        )
+        .bind(att.local_id)
+        .fetch_one(pool)
+        .await
+        .map_err(err)?;
+        // Check first that removing idle entries is enough, so none is deleted for nothing
+        if !open || !relay_has_room(pool, att, cap_bytes, now).await? {
+            return Ok(false);
+        }
+        let oldest: Option<i64> = sqlx::query_scalar(&format!("{IDLE_RELAYS_SQL} LIMIT 1"))
+            .bind(att.local_id)
+            .bind(now - RELAY_BUSY_SECS)
+            .fetch_optional(pool)
+            .await
+            .map_err(err)?;
+        if let Some(local_id) = oldest {
+            sqlx::query("DELETE FROM circle_attachment_relay_wants WHERE local_id = ?")
+                .bind(local_id)
+                .execute(pool)
+                .await
+                .map_err(err)?;
+            drop_unwanted_relays(pool).await?;
+        }
+    }
+}
+
+/// A file this node is trying to get, as told to one neighbour.
+#[derive(FromRow, Clone, Debug, PartialEq, Eq)]
+pub struct OpenWant {
+    pub manifest_envelope_id: String,
+    /// How many more members may pass this want on.
+    pub hops_left: u8,
+}
+
+/// SQL condition: attachment `a` is a download that `?2` may be asked for. A relay entry counts
+/// only if someone other than `?2` wants it. Otherwise a member who merely passed a want on would
+/// fetch the file back from the member who asked, and one click would copy it to everyone.
+const WANTED_FROM_SQL: &str = "a.state IN ('queued', 'downloading') AND (a.purpose = 'wanted'
+     OR (a.purpose = 'relay' AND EXISTS (
+         SELECT 1 FROM circle_attachment_relay_wants w WHERE w.local_id = a.local_id AND w.peer_id <> ?2)))";
+
+/// What to ask `peer_id` for: the user's downloads first, then files other members asked for.
+/// If there are more than `limit`, a random choice, so that none is always left out.
+pub async fn open_wants(
+    pool: &SqlitePool,
+    circle_id: &str,
+    peer_id: &str,
+    limit: usize,
+) -> Result<Vec<OpenWant>, String> {
+    sqlx::query_as(&format!(
+        "SELECT a.manifest_envelope_id, CASE a.purpose WHEN 'wanted' THEN {MAX_RELAY_HOPS} ELSE
+             (SELECT MAX(w.hops_left) - 1 FROM circle_attachment_relay_wants w
+              WHERE w.local_id = a.local_id AND w.peer_id <> ?2) END AS hops_left
+         FROM circle_attachments a
+         WHERE a.circle_id = ?1 AND {WANTED_FROM_SQL}
+         ORDER BY a.purpose = 'relay', random() LIMIT ?3"
+    ))
+    .bind(circle_id)
+    .bind(peer_id)
+    .bind(limit as i64)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("db list wanted attachments failed: {e}"))
+}
+
+/// Whether `peer_id` may still be asked for, or deliver, chunks of this attachment.
+pub async fn is_wanted_from(pool: &SqlitePool, local_id: i64, peer_id: &str) -> Result<bool, String> {
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM circle_attachments a WHERE a.local_id = ?1 AND {WANTED_FROM_SQL})"
+    ))
+    .bind(local_id)
+    .bind(peer_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("db read attachment failed: {e}"))
+}
+
+pub async fn has_chunk(pool: &SqlitePool, local_id: i64, index: u32) -> Result<bool, String> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM circle_attachment_chunks WHERE local_id = ? AND chunk_index = ?)",
+    )
+    .bind(local_id)
+    .bind(index)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("db read attachment chunk failed: {e}"))
+}
+
+/// Circles in which this node knows of any attachment. Members of others need not be contacted.
+pub async fn circles_with_attachments(pool: &SqlitePool) -> Result<Vec<String>, String> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT circle_id FROM circle_attachments WHERE manifest_envelope_id IS NOT NULL ORDER BY circle_id",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("db list circles with attachments failed: {e}"))
 }
 
 // --- Upload ---
@@ -1138,7 +1593,7 @@ pub(crate) mod tests {
         let mut wrong = a.clone();
         wrong.manifest.file_hash = "00".repeat(32);
         let err = verify_file(&pool, None, &wrong).await.unwrap_err();
-        assert_eq!(err, "attachment file hash mismatch");
+        assert_eq!(err, VerifyError::Corrupt("attachment file hash mismatch"));
     }
 
     #[test]
@@ -1366,9 +1821,10 @@ pub(crate) mod tests {
 
         // Full: neither a download nor an upload fits, and the refused upload is cleaned up
         let err = reserve_download(&pool, &third, &limits).await.unwrap_err();
-        assert!(err.contains("storage limit"), "{err}");
+        assert!(matches!(err, DownloadError::StorageFull(_)), "{err}");
+        assert!(err.to_string().contains("storage limit"), "{err}");
         let err = reserve_download(&pool, &second, &limits).await.unwrap_err();
-        assert!(err.contains("in progress"), "{err}");
+        assert_eq!(err, DownloadError::AlreadyOpen);
         let try_upload = |circle| store_upload(&pool, v, circle, info("a"), &b"four"[..], &limits);
         let err = try_upload(CIRCLE).await.unwrap_err();
         assert!(matches!(err, UploadError::StorageFull(_)), "{err}");

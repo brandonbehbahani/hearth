@@ -46,7 +46,7 @@ flowchart LR
 ### Network & Process Isolation
 Hearth runs **two completely separate HTTP servers**:
 1. **Local UI (`127.0.0.1:3000`)** — serves the web interface and local Circle management endpoints. It is **never** exposed to Tor.
-2. **Isolated P2P Listener (`127.0.0.1:<ephemeral>`, or `0.0.0.0:<ephemeral>` only when `HEARTH_LAN_SYNC=1`)** — receives incoming Tor onion service streams (and optional local LAN sync) and exposes **only** authenticated P2P protocol routes (`/api/v1/circle/join`, `/api/v1/circle/envelope`, `/api/v1/circle/sync`) with a 4 MiB body limit. Legacy classical global chat has been retired so 100% of traffic uses hybrid post-quantum MLS.
+2. **Isolated P2P Listener (`127.0.0.1:<ephemeral>`, or `0.0.0.0:<ephemeral>` only when `HEARTH_LAN_SYNC=1`)** — receives incoming Tor onion service streams (and optional local LAN sync) and exposes **only** authenticated P2P protocol routes (`/api/v1/circle/join`, `/api/v1/circle/envelope`, `/api/v1/circle/sync`, `/api/v1/circle/attachment/*`) with a 4 MiB body limit. Legacy classical global chat has been retired so 100% of traffic uses hybrid post-quantum MLS.
 
 ---
 
@@ -145,6 +145,7 @@ cargo test
 | `HEARTH_COVER_TRAFFIC` | `1` (enabled) | Sends 1 KiB fixed-bucket signed cover padding on idle batched sync ticks. Set to `0` to disable. |
 | `HEARTH_SYNC_INTERVAL_SECS` | `30` | Steady cadence (5–300s) for batched Circle, Lantern, and LAN sync ticks. |
 | `HEARTH_LAN_SYNC` | `0` (disabled) | Set to `1` to enable blinded-tag UDP multicast discovery (`239.255.77.77:5354`) and direct off-grid LAN Circle sync. |
+| `HEARTH_ATTACHMENT_RELAY` | `1` (enabled) | Briefly hold encrypted attachment chunks for other members of your Circles (at most 256 MiB, deleted 24 h after the last request). Set to `0`, `false`, or `off` to disable. |
 | `HEARTH_TOR_BRIDGES` | *(unset)* | Optional newline- or `;`-separated Tor bridge lines (`Bridge obfs4 ...`) for censored networks. |
 | `HEARTH_TOR_PT_OBFS4` | *(unset)* | Optional path to local `obfs4proxy` / `lyrebird` binary for `obfs4` bridges. |
 | `HEARTH_TOR_PT_SNOWFLAKE` | *(unset)* | Optional path to local `snowflake-client` binary for `snowflake` bridges. |
@@ -194,6 +195,7 @@ Hearth/
 - `POST /api/v1/circle/join` — Redeem a valid `MemberVouch` invite and return an MLS `Welcome` + `Commit`
 - `POST /api/v1/circle/envelope` — Receive and verify an MLS `Commit` or `ApplicationMessage` envelope
 - `POST /api/v1/circle/sync` — Authenticated batched Circle DAG reconciliation for active members
+- `POST /api/v1/circle/attachment/wants`, `/pull`, `/push` — Signed exchange of encrypted attachment chunks between current Circle members
 - `POST /api/v1/lantern/push` / `POST /api/v1/lantern/pull` — Zero-knowledge Lantern relay endpoints (exposed only in `--mode lantern`)
 
 ---

@@ -1,6 +1,6 @@
 # Design: larger file and media sharing with in-interface playback
 
-- **Status:** Approved by Brandon on 2026-12-25 with all recommended defaults: 100 MiB maximum file; 1 GiB cap per Circle; 512 KiB chunks (64 KiB for tiny files); inline MP4, WebM, MP3, M4A, Ogg, WAV, PNG, JPEG, WebP, and GIF; no Lantern relay; pull, push, and store-and-forward through members; member relay on by default (256 MiB, 24 h) with an off switch; click to download; binary frames; photo metadata stripped by re-encoding, with "send original"; no passphrase requirement, but a warning. Storage, sealing, the manifest, and engine-level sending (§3–§5) are implemented in `src/attachments.rs`, and the upload route (§9) in `src/upload.rs`; the transfer, playback, and UI parts are not.
+- **Status:** Approved by Brandon on 2026-12-25 with all recommended defaults: 100 MiB maximum file; 1 GiB cap per Circle; 512 KiB chunks (64 KiB for tiny files); inline MP4, WebM, MP3, M4A, Ogg, WAV, PNG, JPEG, WebP, and GIF; no Lantern relay; pull, push, and store-and-forward through members; member relay on by default (256 MiB, 24 h) with an off switch; click to download; binary frames; photo metadata stripped by re-encoding, with "send original"; no passphrase requirement, but a warning. Storage, sealing, the manifest, and engine-level sending (§3–§5) are implemented in `src/attachments.rs`, the upload route (§9) in `src/upload.rs`, and the transfer protocol and worker (§6) in `src/transfer.rs` and `src/peer_http.rs`; the playback and UI parts are not.
 - **Covers:** `TODO.md` section 2 (V1–V13, with V9 and V13 as worded in PR #3).
 - **Date:** 2026-12-25
 - **Decisions needed:** listed in [§16](#16-decisions-for-brandon), each with a recommended default.
@@ -209,6 +209,22 @@ aad    = "hearth-attachment-at-rest-v1\0" || len-prefixed attachment_id || chunk
 
 ## 6. Transfer protocol (V2, V6)
 
+**As built** (`src/transfer.rs`, `src/peer_http.rs`), the protocol follows this section, with these differences:
+
+| Difference | Why |
+| :--- | :--- |
+| Requests have a signed `recipient_peer_id` | Without it, a member who receives a request can replay it to another member within 10 minutes. An evicted member could use that to fetch a chunk. |
+| `AttachmentStatus` has a `held` bitmap | The child asks only for chunks the parent has, and can take the finished part of a file still arriving there. |
+| A relay want is never sent to the only neighbour who asked for it | Otherwise every member who passed a want on would fetch the file back from the member who asked, so one click would copy it to the whole Circle. |
+| Wants are kept per neighbour, and a renewal is always accepted. This replaces the "higher `hops_left`" rule in §6.3 | The old rule could drop a second neighbour's want. Wants still die out: each pass lowers `hops_left`, so without a real requester the highest value left falls within a day. |
+| `hops_left: 0` also means "stop fetching this for me" | Sent to other peers once one peer has every missing chunk. It prevents needless copies when nodes can reach each other directly. |
+| The relay cap covers the whole node. A relay entry reserves room when its first chunk is about to arrive | Entries that only pass a want on would otherwise use up the cap. |
+| Relay entries wanted in the last 10 minutes are not removed for a new one; the new one waits | Otherwise files that do not fit together would keep displacing each other, and none would finish. |
+| Unknown attachments get `403` on pull and push, but `pending` in a wants reply | The message with the manifest may still be on its way. |
+| Members of Circles without attachments are not contacted, and unreachable peers are retried after up to 5 minutes | Each attempt costs a Tor lookup. |
+
+A download that receives nothing for 24 hours becomes `unavailable`; time spent switched off does not count. LAN peers are tried first when `HEARTH_LAN_SYNC=1`, then Tor.
+
 ### 6.1 Who can connect to whom
 
 Dark mode is the default: `restricted_discovery_enabled` returns true unless `HEARTH_RESTRICTED_DISCOVERY` is `0`, `false`, or `off` (`src/tor_auth.rs:40`).
@@ -368,6 +384,8 @@ Two other tasks have the same standing:
 
 ## 8. Lantern policy (V7)
 
+**As built:** no chunk is ever sent to a Lantern. Lanterns receive only `circle_envelopes`, and chunks are never stored there.
+
 **Recommended for v1: Lanterns do not carry chunks.** Manifests still travel through them like any message, so an offline member learns that a file exists and sees "waiting for a member who has this file".
 
 - **Quota.** 16 MiB and 200 envelopes per tag cover *all* traffic in an epoch, for a 14-day lifetime. One modest video would crowd out offline text, and `handle_lantern_push` simply rejects what no longer fits.
@@ -380,7 +398,7 @@ If relay support is added later, use a separate table, quota, and opt-in on the 
 
 ## 9. Upload (V8)
 
-**As built:** `src/upload.rs`, without the UI. An optional `mime` field was added, and `Origin` may be missing, since clients other than browsers do not send it.
+**As built:** `src/upload.rs`, without the UI. An optional `mime` field was added, and `Origin` may be missing, since clients other than browsers do not send it. The Download route of §11, `POST /circles/:id/attachments/:manifest_envelope_id/download`, is in the same file with the same guard.
 
 **Proposed** route on `ui_app` **only** *(new)*: `POST /circles/:id/attachments`, `multipart/form-data`. It must never be on `p2p_app`, which Tor peers reach, and which `HEARTH_LAN_SYNC=1` binds to `0.0.0.0` (`src/main.rs:184-188`).
 

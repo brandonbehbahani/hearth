@@ -17,6 +17,7 @@ use tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 use crate::attachments::{self, AttachmentManifest, PendingUpload, ATTACHMENT_PAYLOAD_TYPE};
 use crate::bridges::{BridgeShareAttestation, VouchedIntroduction};
 use crate::qr::safety_number_with_qr;
+use crate::transfer::SignedMessage;
 use crate::vault::Vault;
 use crate::{decode_hex_32, decode_hex_64, is_valid_onion_address, parse_verifying_key, push_len_prefixed};
 
@@ -42,7 +43,7 @@ const MLS_SIGNER_PUB_KEY_ID: &[u8] = b"hearth-local-mls-mldsa44-pk-v1";
 /// How many of a Circle's newest messages `list_messages` returns to the UI.
 const MESSAGE_LIST_LIMIT: i64 = 200;
 
-const PADDING_BUCKETS: [usize; 5] = [1024, 4096, 16384, 65536, 524_288];
+pub const PADDING_BUCKETS: [usize; 5] = [1024, 4096, 16384, 65536, 524_288];
 
 /// Derive a stable, transport-independent PeerId from an Ed25519 verifying key.
 pub fn derive_peer_id(ed25519_pk_bytes: &[u8; 32]) -> String {
@@ -207,6 +208,16 @@ pub async fn init_circle_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             chunk_index INTEGER NOT NULL,
             data BLOB NOT NULL,                 -- encrypted chunk, sealed again at rest
             PRIMARY KEY (local_id, chunk_index),
+            FOREIGN KEY(local_id) REFERENCES circle_attachments(local_id) ON DELETE CASCADE
+        );
+
+        -- Which neighbours want a file this node holds or fetches only for them (purpose 'relay')
+        CREATE TABLE IF NOT EXISTS circle_attachment_relay_wants (
+            local_id INTEGER NOT NULL,
+            peer_id TEXT NOT NULL,
+            hops_left INTEGER NOT NULL,         -- as received; one less is passed on
+            last_wanted_at INTEGER NOT NULL,
+            PRIMARY KEY (local_id, peer_id),
             FOREIGN KEY(local_id) REFERENCES circle_attachments(local_id) ON DELETE CASCADE
         );
         "#,
@@ -598,8 +609,6 @@ pub struct InnerPayload {
 }
 
 impl InnerPayload {
-    // Its only caller outside tests, `send_attachment`, has no route yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new<T: Serialize>(payload_type: &str, body: &T) -> Result<Self, String> {
         if payload_type.is_empty() {
             return Err("payload type cannot be empty".into());
@@ -977,6 +986,25 @@ impl CircleEngine {
 
     pub fn peer_id(&self) -> &str {
         &self.peer_id
+    }
+
+    /// Sign a transfer message with this node's identity key.
+    pub fn sign<T: SignedMessage>(&self, message: T) -> T {
+        message.sign(&self.ed25519_signing_key)
+    }
+
+    /// Identities of the members in the Circle's current MLS epoch, this node included. Unlike
+    /// `circle_members`, this reflects additions and evictions made by any member (M2). Empty if
+    /// this node was itself evicted.
+    pub fn current_members(&self, circle_id: &str) -> Result<Vec<PeerCredentialIdentity>, String> {
+        let group = self.load_group(circle_id)?;
+        if !group.is_active() {
+            return Ok(Vec::new());
+        }
+        Ok(group
+            .members()
+            .filter_map(|member| Self::extract_member_identity(&member.credential).ok())
+            .collect())
     }
 
     fn circle_capabilities() -> Capabilities {

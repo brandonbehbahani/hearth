@@ -1,5 +1,8 @@
-//! `POST /circles/:id/attachments`: upload a file from the local UI and announce it to a Circle.
-//! Design: `docs/design/media-sharing.md` section 9.
+//! Attachment routes for the local UI. Design: `docs/design/media-sharing.md` sections 9 and 11.
+//!
+//! - `POST /circles/:id/attachments`: upload a file and announce it to a Circle.
+//! - `POST /circles/:id/attachments/:manifest_envelope_id/download`: queue a download, which the
+//!   transfer worker then carries out.
 //!
 //! Add [`router`] to the UI router only, never to the P2P router, which Tor peers can reach.
 
@@ -19,7 +22,7 @@ use sqlx::SqlitePool;
 use tokio::sync::Mutex;
 use tokio_util::io::StreamReader;
 
-use crate::attachments::{self, AttachmentLimits, UploadError, UploadInfo};
+use crate::attachments::{self, AttachmentLimits, DownloadError, TransferState, UploadError, UploadInfo};
 use crate::circles::{CircleEngine, CircleMessageRecord};
 use crate::vault::Vault;
 
@@ -61,8 +64,10 @@ pub fn router<S: Clone + Send + Sync + 'static>(state: UploadState) -> Router<S>
     let route = post(upload_attachment)
         .layer(body_limit)
         .layer(middleware::from_fn(require_local_ui));
+    let download = post(download_attachment).layer(middleware::from_fn(require_local_ui));
     Router::new()
         .route("/circles/:id/attachments", route)
+        .route("/circles/:id/attachments/:manifest_envelope_id/download", download)
         .with_state(state)
 }
 
@@ -248,11 +253,43 @@ fn upload_error(e: UploadError) -> HttpError {
     (status, e.to_string())
 }
 
+// --- Download ---
+
+#[derive(Serialize)]
+struct DownloadOutput {
+    state: TransferState,
+}
+
+/// Queue a download. Chunks start to move on the transfer worker's next round, not at once: like
+/// messages, so that the network does not show when somebody clicked.
+async fn download_attachment(
+    State(state): State<UploadState>,
+    Path((circle_id, manifest_envelope_id)): Path<(String, String)>,
+) -> Result<(StatusCode, Json<DownloadOutput>), HttpError> {
+    let internal = |e| (StatusCode::INTERNAL_SERVER_ERROR, e);
+    let vault = state.vault.as_deref();
+    let att = attachments::get_attachment(&state.pool, vault, &circle_id, &manifest_envelope_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, DownloadError::NotFound.to_string()))?;
+    attachments::reserve_download(&state.pool, &att, &state.limits).await.map_err(|e| {
+        let status = match e {
+            DownloadError::NotFound => StatusCode::NOT_FOUND,
+            DownloadError::AlreadyOpen => StatusCode::CONFLICT,
+            DownloadError::StorageFull(_) => StatusCode::INSUFFICIENT_STORAGE,
+            DownloadError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status, e.to_string())
+    })?;
+    Ok((StatusCode::ACCEPTED, Json(DownloadOutput { state: TransferState::Queued })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attachments::tests::sample_file;
-    use crate::attachments::{get_attachment, read_plain_chunk, verify_file, Purpose, TransferState};
+    use crate::attachments::tests::{sample_file, sample_manifest};
+    use crate::attachments::{get_attachment, read_plain_chunk, verify_file, Purpose};
+    use crate::transfer::{TransferConfig, Transfers};
     use axum::body::{to_bytes, Body};
     use axum::http::Method;
     use ed25519_dalek::SigningKey;
@@ -568,14 +605,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_route_queues_once_and_has_the_same_guard() {
+        // Room for one small chunk
+        let limits = AttachmentLimits { circle_cap_bytes: 100 * KIB as u64, ..Default::default() };
+        let node = Node::new(limits).await;
+        let UploadState { pool, .. } = &node.state;
+        for id in ["first", "second"] {
+            attachments::store_received_manifest(pool, None, &node.circle_id, id, "bob", &sample_manifest())
+                .await
+                .unwrap();
+        }
+        let request = |id: &str| {
+            let mut req = node.request("");
+            *req.uri_mut() = format!("{}/{id}/download", node.uri()).parse().unwrap();
+            req
+        };
+
+        for (name, value) in [(REQUEST_HEADER, "0"), ("origin", "null"), ("host", "evil.example")] {
+            let mut req = request("first");
+            req.headers_mut().insert(name, value.parse().unwrap());
+            assert_eq!(node.send(req).await.0, StatusCode::FORBIDDEN, "{name}");
+        }
+        assert_eq!(node.send(request("unknown")).await.0, StatusCode::NOT_FOUND);
+        let att = get_attachment(pool, None, &node.circle_id, "first").await.unwrap().unwrap();
+        assert_eq!(att.state, TransferState::Remote);
+
+        let (status, body) = node.send(request("first")).await;
+        assert_eq!((status, body.as_str()), (StatusCode::ACCEPTED, r#"{"state":"queued"}"#));
+        let att = get_attachment(pool, None, &node.circle_id, "first").await.unwrap().unwrap();
+        assert_eq!((att.state, att.purpose), (TransferState::Queued, Purpose::Wanted));
+        assert_eq!(node.send(request("first")).await.0, StatusCode::CONFLICT);
+        assert_eq!(node.send(request("second")).await.0, StatusCode::INSUFFICIENT_STORAGE);
+    }
+
+    #[tokio::test]
     async fn p2p_router_has_no_upload_route() {
         let node = Node::new(AttachmentLimits::default()).await;
-        let p2p = crate::p2p_router(crate::P2pState {
-            pool: node.state.pool.clone(),
-            circle_engine: node.state.circle_engine.clone(),
-        });
+        let UploadState { pool, vault, circle_engine, .. } = node.state.clone();
+        let config = TransferConfig::from_env(std::time::Duration::ZERO);
+        let transfers = Transfers::new(pool.clone(), vault, circle_engine.clone(), config);
+        let p2p = crate::p2p_router(crate::P2pState { pool, circle_engine }, transfers);
         let (status, _) = send(p2p.clone(), node.request(upload_form(b"data"))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        let mut download = node.request("");
+        *download.uri_mut() = format!("{}/x/download", node.uri()).parse().unwrap();
+        assert_eq!(send(p2p.clone(), download).await.0, StatusCode::NOT_FOUND);
         node.assert_nothing_stored("p2p").await;
 
         // The router under test is the real one: its own routes answer

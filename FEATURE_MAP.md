@@ -1,7 +1,7 @@
 # FEATURE_MAP — hearth
 
 > Written from the source at commit `1a69ed1`. Where `README.md` and the code disagree, this file follows the code and says so.
-> Updated 2026-12-25 for the typed message payload, the approved media design, the asset build script, attachment storage, and the upload route.
+> Updated 2026-12-25 for the typed message payload, the approved media design, the asset build script, attachment storage, the upload route, and attachment transfer.
 > No build or test was run while writing the original; commands come from `Cargo.toml` and `README.md`.
 
 ## 1. Overview & Architecture
@@ -15,7 +15,7 @@ Browser ──► UI router 127.0.0.1:3000 ──► CircleEngine (Mutex) ──
                               sync worker, every 30 s by default
                                │ Tor: members │ Tor: Lanterns │ LAN: TCP peers (opt-in)
                                ▼              ▼               ▼
-Remote node: onion service ──► P2P router (ephemeral port) /api/v1/circle/{join,envelope,sync}
+Remote node: onion service ──► P2P router (ephemeral port) /api/v1/circle/{join,envelope,sync,attachment/*}
 Lantern:     onion service ──► relay router               /api/v1/lantern/{push,pull} ──► lantern.db
 ```
 
@@ -32,7 +32,8 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 | Encrypted messaging | `GET`, `POST /circles/:id/messages`; chat form | `src/circles.rs`: `send_message`, `process_envelope`, `list_messages`, `pad_to_bucket`, `compute_envelope_id` | Tables `circle_envelopes`, `circle_messages` | `padding_buckets_roundtrip_and_hide_exact_length`, `multi_circle_isolation_and_invite_tampering_rejected`, `list_messages_returns_the_newest_messages_in_ascending_order` |
 | Typed message payload (used by attachments) | None; optional `payload` inside the encrypted message | `src/circles.rs`: `InnerPayload`, `CircleInnerMessage::decode`, `send_message_with_payload` | Not sent to the UI. Not stored, except attachment manifests | `typed_payload_round_trips_between_two_engines`, `unknown_payload_type_falls_back_to_content_and_is_stored`, `malformed_payload_falls_back_to_content_and_is_stored`, `old_format_message_without_payload_is_stored`, `plain_text_inner_message_encoding_is_unchanged_by_payload_field` |
 | Attachment upload (no UI yet) | `POST /circles/:id/attachments`, multipart: `author_name`, `caption`, `mime`, then `file` last; needs `X-Hearth-Request: 1` | `src/upload.rs`: `router`, `UploadState`, `check_local_ui_request`, `upload_attachment`, `receive_upload` | Body limit 100 MiB + 64 KiB; 507 at the Circle cap | Tests in `src/upload.rs`; live `curl` (TODO.md Run log) |
-| Attachments: storage, manifest, and sending (no transfer or playback yet) | Sending: the upload route above. Receiving: `process_envelope` stores manifests | `src/attachments.rs`: `AttachmentManifest`, `store_upload`, `link_upload`, `store_received_manifest`, `reserve_download`, `store_received_chunk`, `read_plain_chunk`, `verify_file`, `circle_usage`, `delete_attachment_data`; `src/circles.rs`: `send_attachment` | Tables `circle_attachments`, `circle_attachment_chunks`; 100 MiB per file, 1 GiB per Circle | Tests in `src/attachments.rs`; `attachment_manifest_is_stored_by_sender_and_receiver`, `invalid_attachment_manifest_stores_the_message_but_no_attachment`, `attachment_claiming_another_author_is_rejected`, `attachment_that_cannot_be_sent_leaves_no_rows`, `attachments_are_sealed_at_rest_and_survive_reopening_the_database` |
+| Attachments: storage, manifest, and sending (no playback yet) | Sending: the upload route above. Receiving: `process_envelope` stores manifests | `src/attachments.rs`: `AttachmentManifest`, `store_upload`, `link_upload`, `store_received_manifest`, `reserve_download`, `store_received_chunk`, `finish_download`, `read_plain_chunk`, `verify_file`, `circle_usage`, `delete_attachment_data`; `src/circles.rs`: `send_attachment` | Tables `circle_attachments`, `circle_attachment_chunks`; 100 MiB per file, 1 GiB per Circle | Tests in `src/attachments.rs`; `attachment_manifest_is_stored_by_sender_and_receiver`, `invalid_attachment_manifest_stores_the_message_but_no_attachment`, `attachment_claiming_another_author_is_rejected`, `attachment_that_cannot_be_sent_leaves_no_rows`, `attachments_are_sealed_at_rest_and_survive_reopening_the_database` |
+| Attachment transfer between members | `POST /api/v1/circle/attachment/{wants,pull,push}` (P2P); background worker; `POST /circles/:id/attachments/:manifest_envelope_id/download` queues a download (no UI yet) | `src/transfer.rs`: `Transfers`, `spawn_worker`, `run_round`, `exchange`, `handle_wants`, `handle_pull`, `handle_push`, `SignedMessage`; `src/peer_http.rs`: `PeerTransport`, `NetTransport`, `post_capped`; `src/attachments.rs`: `open_wants`, `record_relay_want`, `admit_relay`, `expire_relays`; `src/circles.rs`: `current_members`; `src/upload.rs`: `download_attachment` | Table `circle_attachment_relay_wants`; `HEARTH_ATTACHMENT_RELAY`; 256 MiB relay cap per node, 24 h | Tests in `src/transfer/tests.rs` and `src/peer_http.rs`; `download_route_queues_once_and_has_the_same_guard`. Two real nodes: not tested |
 | Batched sync and cover padding | Background worker → `POST /api/v1/circle/sync` | `src/main.rs`: worker in `main`, `tor_post_json`, `p2p_circle_sync`; `src/circles.rs`: `sign_batch_sync_request`, `handle_batch_sync` | `HEARTH_SYNC_INTERVAL_SECS`, `HEARTH_COVER_TRAFFIC` | `batched_cover_sync_signs_and_verifies_idle_cover_padding` |
 | Direct envelope ingest | `POST /api/v1/circle/envelope` (P2P) | `src/main.rs`: `p2p_circle_envelope` | Served, but nothing in this repo calls it | Manual |
 | Member eviction | `POST /circles/:id/remove`; "Evict" button | `src/circles.rs`: `remove_member`; `src/tor_auth.rs`: `revoke_peer_clients` | New MLS epoch; `circle_members.status` | `member_vouch_join_epoch_forward_secrecy_and_eviction`, `authorize_bind_and_revoke_persists_in_sqlite` |
@@ -59,7 +60,9 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 │   ├── main.rs                 # Startup, routers, HTTP handlers, sync worker, Lantern daemon, shared hex/onion helpers
 │   ├── circles.rs              # Core: schema, MLS engine, invites, join, envelopes, messages, sync
 │   ├── attachments.rs          # Attachment manifest, chunk encryption, storage, and limits
-│   ├── upload.rs               # Upload route for the UI router, with its request guard
+│   ├── transfer.rs             # Attachment transfer: P2P endpoints and worker; tests in transfer/tests.rs
+│   ├── peer_http.rs            # Size-capped HTTP requests to other nodes over Tor or LAN
+│   ├── upload.rs               # Attachment upload and download routes for the UI router, with their request guard
 │   ├── lantern.rs              # Relay storage and auth, plus client-side Lantern records
 │   ├── bridges.rs              # Signed introductions and share attestations
 │   ├── lan.rs                  # Multicast discovery and LAN HTTP client
@@ -68,7 +71,7 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 │   ├── qr.rs                   # QR SVGs and Safety Numbers
 │   └── db.rs                   # NOT COMPILED: no `mod db` in main.rs
 ├── docs/design/
-│   └── media-sharing.md        # Approved design for file and media sharing; §3–§5 and §9 (route only) are implemented
+│   └── media-sharing.md        # Approved design for file and media sharing; §3–§6, §8, and §9 (route only) are implemented
 ├── scripts/
 │   └── build-assets.sh         # Regenerates assets/*.min.* and *.gz (pinned esbuild + gzip)
 ├── migrations/
@@ -89,7 +92,7 @@ Created at runtime in the working directory, not in git: `chat.db`, `lantern.db`
 `README.md` documents these three commands. The repo has no CI workflows, `package.json`, Makefile, or lint/format config.
 
 ```bash
-# Unit + in-memory SQLite tests (56 test functions across 10 modules). No live Tor or browser coverage.
+# Unit + in-memory SQLite tests (82 test functions across 12 modules). No live Tor or browser coverage.
 cargo test
 
 # Build and run a full node. Needs network for Tor bootstrap; then open http://127.0.0.1:3000
@@ -103,7 +106,7 @@ cargo run -- --mode lantern
 - `README.md` states Rust 1.91+; neither `Cargo.toml` nor a toolchain file enforces it.
 - After editing `assets/*.js` or `assets/style.css`, run `scripts/build-assets.sh`. It minifies with `npx --yes esbuild@0.28.2` and compresses with `gzip -9 -n`. It needs node/npm and GNU gzip, plus network the first time. The output is reproducible; other gzip implementations may give different `.gz` bytes with the same content.
 
-**Environment variables** (all optional): `HEARTH_PASSPHRASE`, `HEARTH_RESTRICTED_DISCOVERY`, `HEARTH_COVER_TRAFFIC`, `HEARTH_SYNC_INTERVAL_SECS` (clamped to 5–300), `HEARTH_LAN_SYNC`, `HEARTH_TOR_BRIDGES`, `HEARTH_TOR_PT_OBFS4`, `HEARTH_TOR_PT_SNOWFLAKE`, `HEARTH_MODE`, `RUST_LOG`.
+**Environment variables** (all optional): `HEARTH_PASSPHRASE`, `HEARTH_RESTRICTED_DISCOVERY`, `HEARTH_COVER_TRAFFIC`, `HEARTH_SYNC_INTERVAL_SECS` (clamped to 5–300), `HEARTH_LAN_SYNC`, `HEARTH_ATTACHMENT_RELAY`, `HEARTH_TOR_BRIDGES`, `HEARTH_TOR_PT_OBFS4`, `HEARTH_TOR_PT_SNOWFLAKE`, `HEARTH_MODE`, `RUST_LOG`.
 
 ## 5. Known Gotchas & Invariants
 
@@ -126,6 +129,12 @@ cargo run -- --mode lantern
 - Decode inner messages with `CircleInnerMessage::decode`, never directly with `serde_json`: the derived `Deserialize` ignores `payload`, and `decode` ensures a bad payload cannot drop a message. MLS decrypts each envelope only once, so a feature must store its payload on receipt.
 - An attachment's `file_key` is in `CircleMessageRecord.payload`, `PendingUpload`, and `StoredAttachment`. Never log a payload or send one to the UI.
 - The attachment chunk format (nonce, `hearth-attachment-chunk-v1` associated data, chunk sizes, zero padding) and the `attachment/v1` manifest are wire formats. The nonce is the chunk index, so never encrypt two files or two versions of a chunk with one key.
+- The attachment transfer messages, their `*_SIG_DOMAIN` strings, the bitmap, and the frame in `src/transfer.rs` are wire formats. Every field except the signature must be in `canonical_bytes`.
+- **Authorize attachment requests with `current_members`, not `circle_members`**, which misses changes made by other members (M2). Answer every authorization failure with the same empty 403.
+- Never hold the `circle_engine` lock during a peer request. The test network fails if a caller does.
+- Store received chunks only through `store_received_chunk`, which checks the manifest hash and that a download is open. A relay entry needs `admit_relay` first.
+- Do not send a relay want to a neighbour who is the only one asking for the file (`WANTED_FROM_SQL`). Otherwise one click copies the file to every member.
+- Always `flush()` a Tor stream after writing: arti holds back the last partial cell.
 - Look attachments up by `(circle_id, manifest_envelope_id)`. `attachment_id` is chosen by the sender and may repeat. Serve files by their content, never by the sender's `mime`.
 - `upload::router` checks `X-Hearth-Request`, `Host`, and `Origin`, because a browser lets any website post a multipart form. New attachment routes that change state need the same guard. The other UI routes do not have it (M11).
 - Do not drop a `store_upload` future midway: its rows would stay until the next start. The upload route runs it in its own task for this reason.
@@ -138,6 +147,11 @@ cargo run -- --mode lantern
 - `encryption.key` appears in `README.md` and `.gitignore`, but no current code creates it.
 
 **Behaviour that differs from what you might expect**
+
+- **Joining and text sync over Tor hang** (M20). `tor_post_json` does not flush its stream, so the end of the request is never sent; it also fails on the way our onion service closes streams. Attachments need this fixed first, because their manifests travel by text sync.
+- A node may hold encrypted chunks of a file its user never opened, for up to a day, because a member it can reach wants that file. Turn this off with `HEARTH_ATTACHMENT_RELAY=0`.
+- Downloads start on the transfer worker's next round, not when the user clicks.
+- LAN beacons are not authenticated. With `HEARTH_LAN_SYNC=1`, someone on the network can pose as a member's address and block transfers with that member, but cannot read or alter files.
 
 - **Lanterns can see the real `circle_id`.** The mailbox tag is blinded, but the pushed `CircleEnvelopeWire` includes `circle_id`, `epoch`, `kind`, and `parents`, and is stored as JSON. Message content stays encrypted. This contradicts the "never learns" comments in `src/lantern.rs` and `src/circles.rs`.
 - **Cover padding is only added when a Circle has no stored envelopes.** The worker passes the full local history on every tick, so `envelopes.is_empty()` is false after the first message or commit.
