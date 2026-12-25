@@ -21,7 +21,7 @@
 
 **Rules that apply to every feature below**
 
-- **UI assets come in threes.** The page loads `assets/app.min.js` and `assets/style.min.css`, and gzip clients get the `.gz` copies. Update source, `.min`, and `.gz` together, then hard-refresh (assets are cached for 7 days). See M4.
+- **UI assets come in threes.** The page loads `assets/app.min.js` and `assets/style.min.css`, and gzip clients get the `.gz` copies. Edit the source, run `scripts/build-assets.sh` to regenerate `.min` and `.gz`, then hard-refresh (assets are cached for 7 days). See M4.
 - **Schema changes** go in `init_circle_tables` (`src/circles.rs`), not `src/db.rs` or `migrations/`. `CREATE TABLE IF NOT EXISTS` will not add columns to an existing table; follow the `ALTER TABLE` pattern already in that function.
 - **New UI routes** go on `ui_app` only. Never add them to `p2p_app`, which Tor peers can reach.
 - **Render user content with `textContent`.** The CSP blocks inline scripts and external hosts.
@@ -208,8 +208,11 @@ All fixes below are proposals. "Blocks" marks tasks that feature work depends on
   - Preserve order, because commits must be applied in sequence.
   - Stop re-sending envelopes a peer can never decrypt, such as those from before it joined.
   - Verify: new test syncing over 4 MiB of history in several requests, each under the limit.
-- [ ] **M4. Add a documented way to regenerate `.min` and `.gz` assets. (Blocks reliable UI work.)** The minifier used is not recorded in the repo. Agree on the tool with Brandon first, since the project avoids extra dependencies.
+- [x] **M4. Add a documented way to regenerate `.min` and `.gz` assets. (Blocks reliable UI work.)** The minifier originally used was not recorded in the repo.
   - Verify: run it on unchanged sources, confirm the UI still works, and add the command to `FEATURE_MAP.md` §4.
+  - Done 2026-12-25 on `feat/media-sharing-design-p1` (PR #4). Command: `scripts/build-assets.sh`. It runs `npx --yes esbuild@0.28.2 --minify --target=es2020`, then `gzip -9 -n`. Needs node/npm and GNU gzip; nothing is added to `Cargo.toml`.
+  - Why esbuild: one pinned tool covers JS and CSS, and it parses the code rather than matching text. No tool tried reproduces the old files exactly; `rjsmin` 1.1.0–1.2.5 differs only in newlines for `app` and `flyover`, but does not shrink the shaders in `flyover_gl`.
+  - Evidence: two runs gave identical SHA-256 sums; `node --check` passes on all three JS files. The old and new files have the same JS, shader, and CSS content apart from whitespace, comments, renamed local variables, and equivalent shorter syntax. Total `.min` size 299,885 → 252,676 bytes; `.gz` 85,422 → 81,966 bytes. `flyover_gl.min.js.gz` alone grew by 2,720 bytes, because esbuild leaves whitespace and comments in shader strings.
 - [ ] **M5. Check whether messages sent during a membership change are lost.** The MLS configs in `create_circle` and `complete_join` do not set a past-epoch window, and nothing handles two members committing at once. Confirm the OpenMLS 0.9 defaults and write a test before proposing a fix. Keeping old epoch keys weakens forward secrecy.
   - Verify: new test that delivers an epoch N message after the commit to N+1, and one with two competing commits.
 
@@ -256,3 +259,4 @@ All fixes below are proposals. "Blocks" marks tasks that feature work depends on
 | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-25 | P1; V1–V3 design draft | `feat/media-sharing-design-p1` (no PR yet) | `cargo build`: OK, no new warnings (1 existing, `BridgeShareAttestation::verify` unused). `cargo test`: 25 passed, 0 failed, 0 ignored (20 existing, 5 new). `cargo clippy --all-targets`: no new warnings (same 4 pre-existing as `main`; the payload on `CircleMessageRecord` is boxed to avoid `large_enum_variant`). Not run: `cargo run` / live Tor | V1–V3 stay open until Brandon approves the design. P10 not done: neither `rjsmin` 1.3.0 nor `jsmin` 3.0.1 reproduces `assets/app.min.js` exactly (M4). |
 | 2026-12-25 | M19 (`complete_join` data loss) | `feat/media-sharing-design-p1`, PR #4 | `cargo build`: OK (1 existing warning). `cargo test`: 27 passed, 0 failed, 0 ignored (25 existing, 2 new); the history test was confirmed to fail on the old code. `cargo clippy --all-targets`: the same 4 existing warnings. Not run: `cargo run` / live Tor | Also marked the media design approved by Brandon. |
+| 2026-12-25 | M4 (asset build) | `feat/media-sharing-design-p1`, PR #4 | `scripts/build-assets.sh` run twice: byte-identical. `node --check`: OK for all 3 JS files. Headless Chrome with a stub server, old and new assets: no JS errors, 17/17 shader programs link, Canvas fallback draws, identical computed styles. Not run: against a live node, or in Firefox | esbuild 0.28.2 through `npx`. Sources unchanged; all 8 generated files changed. |

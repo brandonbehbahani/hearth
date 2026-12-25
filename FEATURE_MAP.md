@@ -1,7 +1,7 @@
 # FEATURE_MAP — hearth
 
 > Written from the source at commit `1a69ed1`. Where `README.md` and the code disagree, this file follows the code and says so.
-> Updated 2026-12-25 for the typed message payload, the approved media design.
+> Updated 2026-12-25 for the typed message payload, the approved media design, and the asset build script.
 > No build or test was run while writing the original; commands come from `Cargo.toml` and `README.md`.
 
 ## 1. Overview & Architecture
@@ -65,6 +65,8 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 │   └── db.rs                   # NOT COMPILED: no `mod db` in main.rs
 ├── docs/design/
 │   └── media-sharing.md        # Approved design for file and media sharing; nothing in it is implemented
+├── scripts/
+│   └── build-assets.sh         # Regenerates assets/*.min.* and *.gz (pinned esbuild + gzip)
 ├── migrations/
 │   └── 20240101000000_initial_schema.sql   # Legacy schema, referenced only by db.rs
 ├── templates/
@@ -95,7 +97,7 @@ cargo run -- --mode lantern
 
 - Append a test name to run one, e.g. `cargo test bridge_share_enforces_author_shareable_consent`.
 - `README.md` states Rust 1.91+; neither `Cargo.toml` nor a toolchain file enforces it.
-- There is no command to regenerate the minified or gzipped assets (see §5).
+- After editing `assets/*.js` or `assets/style.css`, run `scripts/build-assets.sh`. It minifies with `npx --yes esbuild@0.28.2` and compresses with `gzip -9 -n`. It needs node/npm and GNU gzip, plus network the first time. The output is reproducible; other gzip implementations may give different `.gz` bytes with the same content.
 
 **Environment variables** (all optional): `HEARTH_PASSPHRASE`, `HEARTH_RESTRICTED_DISCOVERY`, `HEARTH_COVER_TRAFFIC`, `HEARTH_SYNC_INTERVAL_SECS` (clamped to 5–300), `HEARTH_LAN_SYNC`, `HEARTH_TOR_BRIDGES`, `HEARTH_TOR_PT_OBFS4`, `HEARTH_TOR_PT_SNOWFLAKE`, `HEARTH_MODE`, `RUST_LOG`.
 
@@ -103,7 +105,7 @@ cargo run -- --mode lantern
 
 **Editing and running**
 
-- **Editing `assets/app.js` alone changes nothing in the browser.** `templates/index.html` loads the `.min` files, and `ServeDir::precompressed_gzip` prefers their `.gz` copies. Update source, `.min`, and `.gz` together; the minifier used is not recorded in the repo.
+- **Editing `assets/app.js` alone changes nothing in the browser.** `templates/index.html` loads the `.min` files, and `ServeDir::precompressed_gzip` prefers their `.gz` copies. Run `scripts/build-assets.sh` after every source edit and commit all the generated files.
 - Assets are sent with a 7-day `Cache-Control` and unversioned URLs, so hard-refresh after changes.
 - Run from the repo root: `assets/`, the databases, and key files all use paths relative to the working directory. Template edits need a rebuild; asset edits do not.
 - UI port 3000 is hardcoded, so two full nodes cannot run on one host without a code change.
