@@ -1581,7 +1581,6 @@ impl CircleEngine {
     ///
     /// The message is never marked shareable, because a Bridge would forward only its fallback
     /// text.
-    #[cfg_attr(not(test), allow(dead_code))] // the upload route (V8) will call this
     pub async fn send_attachment(
         &mut self,
         pool: &SqlitePool,
@@ -1595,7 +1594,6 @@ impl CircleEngine {
         result
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     async fn try_send_attachment(
         &mut self,
         pool: &SqlitePool,
@@ -2559,7 +2557,7 @@ mod tests {
         future
     }
 
-    /// Store and send a file, as the upload route will.
+    /// Store and send a file, as the upload route does.
     async fn send_file(
         sender: &mut CircleEngine,
         db: &SqlitePool,

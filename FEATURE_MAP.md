@@ -1,7 +1,7 @@
 # FEATURE_MAP — hearth
 
 > Written from the source at commit `1a69ed1`. Where `README.md` and the code disagree, this file follows the code and says so.
-> Updated 2026-12-25 for the typed message payload, the approved media design, the asset build script, and attachment storage.
+> Updated 2026-12-25 for the typed message payload, the approved media design, the asset build script, attachment storage, and the upload route.
 > No build or test was run while writing the original; commands come from `Cargo.toml` and `README.md`.
 
 ## 1. Overview & Architecture
@@ -31,7 +31,8 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 | Join a Circle | `POST /circles/join` → remote `POST /api/v1/circle/join` | `src/circles.rs`: `build_join_request`, `accept_join_request`, `complete_join`; `src/main.rs`: `join_circle_handler`, `p2p_circle_join` | MLS KeyPackage / Welcome; Tor | `member_vouch_join_epoch_forward_secrecy_and_eviction`, `rejoining_a_circle_keeps_history_and_verified_members`, `rejoining_clears_verified_when_a_members_key_changed` (engine only, no Tor) |
 | Encrypted messaging | `GET`, `POST /circles/:id/messages`; chat form | `src/circles.rs`: `send_message`, `process_envelope`, `list_messages`, `pad_to_bucket`, `compute_envelope_id` | Tables `circle_envelopes`, `circle_messages` | `padding_buckets_roundtrip_and_hide_exact_length`, `multi_circle_isolation_and_invite_tampering_rejected`, `list_messages_returns_the_newest_messages_in_ascending_order` |
 | Typed message payload (used by attachments) | None; optional `payload` inside the encrypted message | `src/circles.rs`: `InnerPayload`, `CircleInnerMessage::decode`, `send_message_with_payload` | Not sent to the UI. Not stored, except attachment manifests | `typed_payload_round_trips_between_two_engines`, `unknown_payload_type_falls_back_to_content_and_is_stored`, `malformed_payload_falls_back_to_content_and_is_stored`, `old_format_message_without_payload_is_stored`, `plain_text_inner_message_encoding_is_unchanged_by_payload_field` |
-| Attachments: storage, manifest, and sending (engine only; no route, transfer, or UI yet) | None. Receiving is live: `process_envelope` stores manifests | `src/attachments.rs`: `AttachmentManifest`, `store_upload`, `link_upload`, `store_received_manifest`, `reserve_download`, `store_received_chunk`, `read_plain_chunk`, `verify_file`, `circle_usage`, `delete_attachment_data`; `src/circles.rs`: `send_attachment` | Tables `circle_attachments`, `circle_attachment_chunks`; 100 MiB per file, 1 GiB per Circle | Tests in `src/attachments.rs`; `attachment_manifest_is_stored_by_sender_and_receiver`, `invalid_attachment_manifest_stores_the_message_but_no_attachment`, `attachment_claiming_another_author_is_rejected`, `attachment_that_cannot_be_sent_leaves_no_rows`, `attachments_are_sealed_at_rest_and_survive_reopening_the_database` |
+| Attachment upload (no UI yet) | `POST /circles/:id/attachments`, multipart: `author_name`, `caption`, `mime`, then `file` last; needs `X-Hearth-Request: 1` | `src/upload.rs`: `router`, `UploadState`, `check_local_ui_request`, `upload_attachment`, `receive_upload` | Body limit 100 MiB + 64 KiB; 507 at the Circle cap | Tests in `src/upload.rs`; live `curl` (TODO.md Run log) |
+| Attachments: storage, manifest, and sending (no transfer or playback yet) | Sending: the upload route above. Receiving: `process_envelope` stores manifests | `src/attachments.rs`: `AttachmentManifest`, `store_upload`, `link_upload`, `store_received_manifest`, `reserve_download`, `store_received_chunk`, `read_plain_chunk`, `verify_file`, `circle_usage`, `delete_attachment_data`; `src/circles.rs`: `send_attachment` | Tables `circle_attachments`, `circle_attachment_chunks`; 100 MiB per file, 1 GiB per Circle | Tests in `src/attachments.rs`; `attachment_manifest_is_stored_by_sender_and_receiver`, `invalid_attachment_manifest_stores_the_message_but_no_attachment`, `attachment_claiming_another_author_is_rejected`, `attachment_that_cannot_be_sent_leaves_no_rows`, `attachments_are_sealed_at_rest_and_survive_reopening_the_database` |
 | Batched sync and cover padding | Background worker → `POST /api/v1/circle/sync` | `src/main.rs`: worker in `main`, `tor_post_json`, `p2p_circle_sync`; `src/circles.rs`: `sign_batch_sync_request`, `handle_batch_sync` | `HEARTH_SYNC_INTERVAL_SECS`, `HEARTH_COVER_TRAFFIC` | `batched_cover_sync_signs_and_verifies_idle_cover_padding` |
 | Direct envelope ingest | `POST /api/v1/circle/envelope` (P2P) | `src/main.rs`: `p2p_circle_envelope` | Served, but nothing in this repo calls it | Manual |
 | Member eviction | `POST /circles/:id/remove`; "Evict" button | `src/circles.rs`: `remove_member`; `src/tor_auth.rs`: `revoke_peer_clients` | New MLS epoch; `circle_members.status` | `member_vouch_join_epoch_forward_secrecy_and_eviction`, `authorize_bind_and_revoke_persists_in_sqlite` |
@@ -58,6 +59,7 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 │   ├── main.rs                 # Startup, routers, HTTP handlers, sync worker, Lantern daemon, shared hex/onion helpers
 │   ├── circles.rs              # Core: schema, MLS engine, invites, join, envelopes, messages, sync
 │   ├── attachments.rs          # Attachment manifest, chunk encryption, storage, and limits
+│   ├── upload.rs               # Upload route for the UI router, with its request guard
 │   ├── lantern.rs              # Relay storage and auth, plus client-side Lantern records
 │   ├── bridges.rs              # Signed introductions and share attestations
 │   ├── lan.rs                  # Multicast discovery and LAN HTTP client
@@ -66,7 +68,7 @@ Names in the Verification column are Rust tests, all run by `cargo test`. "Manua
 │   ├── qr.rs                   # QR SVGs and Safety Numbers
 │   └── db.rs                   # NOT COMPILED: no `mod db` in main.rs
 ├── docs/design/
-│   └── media-sharing.md        # Approved design for file and media sharing; §3–§5 are implemented
+│   └── media-sharing.md        # Approved design for file and media sharing; §3–§5 and §9 (route only) are implemented
 ├── scripts/
 │   └── build-assets.sh         # Regenerates assets/*.min.* and *.gz (pinned esbuild + gzip)
 ├── migrations/
@@ -87,7 +89,7 @@ Created at runtime in the working directory, not in git: `chat.db`, `lantern.db`
 `README.md` documents these three commands. The repo has no CI workflows, `package.json`, Makefile, or lint/format config.
 
 ```bash
-# Unit + in-memory SQLite tests (47 test functions across 9 modules). No live Tor or browser coverage.
+# Unit + in-memory SQLite tests (56 test functions across 10 modules). No live Tor or browser coverage.
 cargo test
 
 # Build and run a full node. Needs network for Tor bootstrap; then open http://127.0.0.1:3000
@@ -125,6 +127,8 @@ cargo run -- --mode lantern
 - An attachment's `file_key` is in `CircleMessageRecord.payload`, `PendingUpload`, and `StoredAttachment`. Never log a payload or send one to the UI.
 - The attachment chunk format (nonce, `hearth-attachment-chunk-v1` associated data, chunk sizes, zero padding) and the `attachment/v1` manifest are wire formats. The nonce is the chunk index, so never encrypt two files or two versions of a chunk with one key.
 - Look attachments up by `(circle_id, manifest_envelope_id)`. `attachment_id` is chosen by the sender and may repeat. Serve files by their content, never by the sender's `mime`.
+- `upload::router` checks `X-Hearth-Request`, `Host`, and `Origin`, because a browser lets any website post a multipart form. New attachment routes that change state need the same guard. The other UI routes do not have it (M11).
+- Do not drop a `store_upload` future midway: its rows would stay until the next start. The upload route runs it in its own task for this reason.
 - Do not hold the `circle_engine` lock during `store_upload`; only `send_attachment` needs the engine.
 - Never use `INSERT OR REPLACE` on `circles`: it deletes the row first, and `ON DELETE CASCADE` wipes the Circle's history. Use `ON CONFLICT ... DO UPDATE`.
 - Call `HearthMlsProvider::persist` after any MLS state change; group state lives in memory until then.

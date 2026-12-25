@@ -8,8 +8,8 @@
 //! To send a file, call [`store_upload`] and then `CircleEngine::send_attachment`. Only the second
 //! call needs the engine, so its lock is never held while a file is being read.
 
-// Upload, transfer, and playback routes (V6, V8, V9) are not built yet, so outside tests only the
-// receiving side is called.
+// Transfer and playback routes (V6, V9) are not built yet, so outside tests only uploading and
+// storing received manifests are used.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use base64::prelude::*;
@@ -644,15 +644,23 @@ impl Default for AttachmentLimits {
 }
 
 impl AttachmentLimits {
-    pub fn check_file_size(&self, size: u64) -> Result<(), String> {
-        let max = self.max_file_bytes.min(MAX_FILE_BYTES);
+    /// The largest file allowed, whatever `max_file_bytes` is set to.
+    pub fn max_file_size(&self) -> u64 {
+        self.max_file_bytes.min(MAX_FILE_BYTES)
+    }
+
+    pub fn check_file_size(&self, size: u64) -> Result<(), UploadError> {
         if size == 0 {
-            return Err("file is empty".into());
+            return Err(UploadError::BadInput("file is empty".into()));
         }
-        if size > max {
-            return Err(format!("file is larger than the {} limit", format_size(max)));
+        if size > self.max_file_size() {
+            return Err(UploadError::TooLarge(self.too_large_error()));
         }
         Ok(())
+    }
+
+    pub fn too_large_error(&self) -> String {
+        format!("file is larger than the {} limit", format_size(self.max_file_size()))
     }
 
     fn cap_error(&self) -> String {
@@ -715,6 +723,41 @@ pub async fn reserve_download(
 
 // --- Upload ---
 
+/// Why an upload was refused, so that a route can choose a status code.
+#[derive(Debug)]
+pub enum UploadError {
+    BadInput(String),
+    TooLarge(String),
+    /// The Circle's storage cap is reached.
+    StorageFull(String),
+    /// The file could not be read to its end.
+    Read(std::io::Error),
+    Internal(String),
+}
+
+impl std::fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadInput(e) | Self::TooLarge(e) | Self::StorageFull(e) | Self::Internal(e) => {
+                f.write_str(e)
+            }
+            Self::Read(e) => write!(f, "reading the file failed: {e}"),
+        }
+    }
+}
+
+impl From<String> for UploadError {
+    fn from(e: String) -> Self {
+        Self::Internal(e)
+    }
+}
+
+impl From<&str> for UploadError {
+    fn from(e: &str) -> Self {
+        Self::Internal(e.into())
+    }
+}
+
 /// What the uploader says about a file. All of it is untrusted.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UploadInfo<'a> {
@@ -736,7 +779,8 @@ pub struct PendingUpload {
 /// Stops as soon as the file or the Circle's storage passes its limit.
 ///
 /// On error nothing is kept. If the returned future is dropped midway, the partial upload stays
-/// until [`delete_unfinished_uploads`] runs at the next start.
+/// until [`delete_unfinished_uploads`] runs at the next start, so run it in a task that outlives
+/// the request, as the upload route does.
 pub async fn store_upload<R: AsyncRead + Unpin>(
     pool: &SqlitePool,
     vault: Option<&Vault>,
@@ -744,10 +788,11 @@ pub async fn store_upload<R: AsyncRead + Unpin>(
     info: UploadInfo<'_>,
     reader: R,
     limits: &AttachmentLimits,
-) -> Result<PendingUpload, String> {
+) -> Result<PendingUpload, UploadError> {
     let caption = info.caption.trim();
     if caption.len() > MAX_CAPTION_BYTES {
-        return Err(format!("caption is longer than {MAX_CAPTION_BYTES} bytes"));
+        let e = format!("caption is longer than {MAX_CAPTION_BYTES} bytes");
+        return Err(UploadError::BadInput(e));
     }
     let mime = info.mime.trim();
 
@@ -809,7 +854,7 @@ async fn store_upload_chunks<R: AsyncRead + Unpin>(
     manifest: &mut AttachmentManifest,
     mut reader: R,
     limits: &AttachmentLimits,
-) -> Result<(), String> {
+) -> Result<(), UploadError> {
     let (stored, reserved) = usage_sql();
     // The check and the insert are one statement, so parallel uploads cannot pass the cap together
     let insert_sql = format!(
@@ -821,7 +866,7 @@ async fn store_upload_chunks<R: AsyncRead + Unpin>(
     let mut chunk_hashes = Vec::new();
     let mut buf = Zeroizing::new(vec![0u8; LARGE_CHUNK_BYTES as usize]);
     loop {
-        let len = read_full(&mut reader, &mut buf).await?;
+        let len = read_full(&mut reader, &mut buf).await.map_err(UploadError::Read)?;
         if len == 0 {
             break;
         }
@@ -854,7 +899,7 @@ async fn store_upload_chunks<R: AsyncRead + Unpin>(
             .await
             .map_err(|e| format!("db insert attachment chunk failed: {e}"))?;
         if inserted.rows_affected() == 0 {
-            return Err(limits.cap_error());
+            return Err(UploadError::StorageFull(limits.cap_error()));
         }
         manifest.chunk_count += 1;
         if len < buf.len() {
@@ -868,13 +913,12 @@ async fn store_upload_chunks<R: AsyncRead + Unpin>(
 }
 
 /// Fill `buf`, stopping early only at the end of the input. Returns the bytes read.
-async fn read_full(reader: &mut (impl AsyncRead + Unpin), buf: &mut [u8]) -> Result<usize, String> {
+async fn read_full(reader: &mut (impl AsyncRead + Unpin), buf: &mut [u8]) -> std::io::Result<usize> {
     let mut len = 0;
     while len < buf.len() {
-        match reader.read(&mut buf[len..]).await {
-            Ok(0) => break,
-            Ok(n) => len += n,
-            Err(e) => return Err(format!("reading the file failed: {e}")),
+        match reader.read(&mut buf[len..]).await? {
+            0 => break,
+            n => len += n,
         }
     }
     Ok(len)
@@ -1254,11 +1298,11 @@ pub(crate) mod tests {
 
         // An endless input stops at the limit instead of being read to the end
         let endless = store_upload(&pool, None, CIRCLE, info("a"), tokio::io::repeat(7), &limits);
-        assert!(endless.await.unwrap_err().contains("larger than"));
+        assert!(matches!(endless.await, Err(UploadError::TooLarge(_))));
         let err = store_upload(&pool, None, CIRCLE, info("a"), &data[..], &limits).await.unwrap_err();
-        assert!(err.contains("larger than"));
+        assert!(matches!(err, UploadError::TooLarge(_)), "{err}");
         let err = store_upload(&pool, None, CIRCLE, info("a"), &b""[..], &limits).await.unwrap_err();
-        assert_eq!(err, "file is empty");
+        assert_eq!(err.to_string(), "file is empty");
 
         let caption = "x".repeat(MAX_CAPTION_BYTES + 1);
         let long = UploadInfo { caption: &caption, ..info("a") };
@@ -1267,7 +1311,7 @@ pub(crate) mod tests {
 
         let broken = disconnecting_reader(&data[..LARGE + 5]);
         let err = store_upload(&pool, None, CIRCLE, info("a"), broken, &limits).await.unwrap_err();
-        assert!(err.contains("reading the file failed"));
+        assert!(matches!(err, UploadError::Read(_)), "{err}");
 
         assert_eq!(count(&pool, "circle_attachments").await, 0);
         assert_eq!(count(&pool, "circle_attachment_chunks").await, 0);
@@ -1327,7 +1371,8 @@ pub(crate) mod tests {
         assert!(err.contains("in progress"), "{err}");
         let try_upload = |circle| store_upload(&pool, v, circle, info("a"), &b"four"[..], &limits);
         let err = try_upload(CIRCLE).await.unwrap_err();
-        assert!(err.contains("storage limit"), "{err}");
+        assert!(matches!(err, UploadError::StorageFull(_)), "{err}");
+        assert!(err.to_string().contains("storage limit"), "{err}");
         assert_eq!(count(&pool, "circle_attachments").await, 4);
         assert_eq!(circle_usage(&pool, CIRCLE).await.unwrap(), usage(2, 1));
 

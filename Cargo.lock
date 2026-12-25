@@ -2046,6 +2046,7 @@ dependencies = [
  "tor-keymgr",
  "tor-llcrypto",
  "tor-rtcompat",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",

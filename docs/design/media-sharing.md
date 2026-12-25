@@ -1,6 +1,6 @@
 # Design: larger file and media sharing with in-interface playback
 
-- **Status:** Approved by Brandon on 2026-12-25 with all recommended defaults: 100 MiB maximum file; 1 GiB cap per Circle; 512 KiB chunks (64 KiB for tiny files); inline MP4, WebM, MP3, M4A, Ogg, WAV, PNG, JPEG, WebP, and GIF; no Lantern relay; pull, push, and store-and-forward through members; member relay on by default (256 MiB, 24 h) with an off switch; click to download; binary frames; photo metadata stripped by re-encoding, with "send original"; no passphrase requirement, but a warning. Storage, sealing, the manifest, and engine-level sending (§3–§5) are implemented in `src/attachments.rs`; the transfer, upload, and playback parts are not.
+- **Status:** Approved by Brandon on 2026-12-25 with all recommended defaults: 100 MiB maximum file; 1 GiB cap per Circle; 512 KiB chunks (64 KiB for tiny files); inline MP4, WebM, MP3, M4A, Ogg, WAV, PNG, JPEG, WebP, and GIF; no Lantern relay; pull, push, and store-and-forward through members; member relay on by default (256 MiB, 24 h) with an off switch; click to download; binary frames; photo metadata stripped by re-encoding, with "send original"; no passphrase requirement, but a warning. Storage, sealing, the manifest, and engine-level sending (§3–§5) are implemented in `src/attachments.rs`, and the upload route (§9) in `src/upload.rs`; the transfer, playback, and UI parts are not.
 - **Covers:** `TODO.md` section 2 (V1–V13, with V9 and V13 as worded in PR #3).
 - **Date:** 2026-12-25
 - **Decisions needed:** listed in [§16](#16-decisions-for-brandon), each with a recommended default.
@@ -379,6 +379,8 @@ Two other tasks have the same standing:
 If relay support is added later, use a separate table, quota, and opt-in on the Lantern side.
 
 ## 9. Upload (V8)
+
+**As built:** `src/upload.rs`, without the UI. An optional `mime` field was added, and `Origin` may be missing, since clients other than browsers do not send it.
 
 **Proposed** route on `ui_app` **only** *(new)*: `POST /circles/:id/attachments`, `multipart/form-data`. It must never be on `p2p_app`, which Tor peers reach, and which `HEARTH_LAN_SYNC=1` binds to `0.0.0.0` (`src/main.rs:184-188`).
 

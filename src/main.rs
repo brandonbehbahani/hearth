@@ -5,6 +5,7 @@ mod lan;
 mod lantern;
 mod qr;
 mod tor_auth;
+mod upload;
 mod vault;
 
 use std::{
@@ -423,6 +424,12 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // Isolated P2P Protocol Router (Tor-facing / optional LAN-facing ONLY)
+    let p2p_app = p2p_router(P2pState {
+        pool: app_state.pool.clone(),
+        circle_engine: app_state.circle_engine.clone(),
+    });
+
     // Local-only Web UI Router (127.0.0.1:3000) — NEVER exposed to Tor or LAN
     let ui_app = Router::new()
         .route("/", get(index))
@@ -452,16 +459,14 @@ async fn main() -> anyhow::Result<()> {
             "/bridges/verify-introduction",
             post(verify_vouched_intro_handler),
         )
+        .merge(upload::router(upload::UploadState {
+            pool: app_state.pool.clone(),
+            vault: Some(vault),
+            circle_engine: app_state.circle_engine.clone(),
+            limits: attachments::AttachmentLimits::default(),
+        }))
         .nest_service("/assets", ServeDir::new("assets").precompressed_gzip())
         .layer(middleware::from_fn(security_headers))
-        .with_state(app_state.clone());
-
-    // Isolated P2P Protocol Router (Tor-facing / optional LAN-facing ONLY)
-    let p2p_app = Router::new()
-        .route("/api/v1/circle/join", post(p2p_circle_join))
-        .route("/api/v1/circle/envelope", post(p2p_circle_envelope))
-        .route("/api/v1/circle/sync", post(p2p_circle_sync))
-        .layer(DefaultBodyLimit::max(MAX_P2P_BODY_BYTES))
         .with_state(app_state);
 
     let ui_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
@@ -492,6 +497,22 @@ async fn main() -> anyhow::Result<()> {
     )?;
 
     Ok(())
+}
+
+/// All that the Tor-facing handlers can reach.
+#[derive(Clone)]
+struct P2pState {
+    pool: SqlitePool,
+    circle_engine: Arc<tokio::sync::Mutex<circles::CircleEngine>>,
+}
+
+fn p2p_router(state: P2pState) -> Router {
+    Router::new()
+        .route("/api/v1/circle/join", post(p2p_circle_join))
+        .route("/api/v1/circle/envelope", post(p2p_circle_envelope))
+        .route("/api/v1/circle/sync", post(p2p_circle_sync))
+        .layer(DefaultBodyLimit::max(MAX_P2P_BODY_BYTES))
+        .with_state(state)
 }
 
 async fn shutdown_signal() {
@@ -1049,7 +1070,7 @@ async fn verify_vouched_intro_handler(
 // --- Tor / LAN P2P Protocol Handlers (/api/v1/circle/*) ---
 
 async fn p2p_circle_join(
-    State(state): State<Arc<AppState>>,
+    State(state): State<P2pState>,
     Json(req): Json<circles::CircleJoinRequest>,
 ) -> Result<Json<circles::CircleJoinResponse>, StatusCode> {
     let resp = {
@@ -1074,7 +1095,7 @@ async fn p2p_circle_join(
 }
 
 async fn p2p_circle_envelope(
-    State(state): State<Arc<AppState>>,
+    State(state): State<P2pState>,
     Json(env): Json<circles::CircleEnvelopeWire>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let mut engine = state.circle_engine.lock().await;
@@ -1091,7 +1112,7 @@ async fn p2p_circle_envelope(
 }
 
 async fn p2p_circle_sync(
-    State(state): State<Arc<AppState>>,
+    State(state): State<P2pState>,
     Json(req): Json<circles::CircleBatchSyncRequest>,
 ) -> Result<Json<circles::CircleBatchSyncResponse>, StatusCode> {
     let mut engine = state.circle_engine.lock().await;
