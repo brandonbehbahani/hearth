@@ -730,12 +730,52 @@ async fn tor_post_json<Req: Serialize, Resp: serde::de::DeserializeOwned>(
         .write_all(request.as_bytes())
         .await
         .map_err(|e| format!("Tor write failed: {e}"))?;
-
-    let mut response = String::new();
     stream
-        .read_to_string(&mut response)
+        .flush()
         .await
-        .map_err(|e| format!("Tor read failed: {e}"))?;
+        .map_err(|e| format!("Tor flush failed: {e}"))?;
+
+    // Stop at Content-Length instead of waiting for EOF: Arti peers close streams with
+    // END reason MISC, which surfaces as a read error even after a complete response.
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let total_len = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..pos]);
+            let len = head
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                .ok_or("peer response has no valid Content-Length")?;
+            break (pos + 4)
+                .checked_add(len)
+                .ok_or("peer response Content-Length too large")?;
+        }
+        if raw.len() > 64 * 1024 {
+            return Err("peer response headers too large".into());
+        }
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("Tor read failed: {e}"))?;
+        if n == 0 {
+            return Err("peer closed before sending a response".into());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    };
+    while raw.len() < total_len {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("Tor read failed: {e}"))?;
+        if n == 0 {
+            return Err("peer closed mid-response".into());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    raw.truncate(total_len);
+    let response = String::from_utf8(raw).map_err(|e| format!("non-UTF-8 response: {e}"))?;
 
     if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
         let status_line = response.lines().next().unwrap_or("empty response");
